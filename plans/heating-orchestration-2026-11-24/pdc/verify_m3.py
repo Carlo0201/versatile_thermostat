@@ -59,6 +59,8 @@ def baseline(name: str) -> dict[str, Any]:
 DIAG_FILE = PDC_DIR / "fonti" / "pdc_diagnostica_2026-11-23.json"
 DIAG = json.loads(DIAG_FILE.read_text(encoding="utf-8"))
 
+# The baseline templates keep the times of the legacy automations; the shipped defaults differ since oikos.12.
+LEGACY_TIMES = {"min_on_s": 600.0, "off_cooldown_s": 600.0, "stop_margin_c": 0.2, "safety_ceiling_c": 0.0, "safety_margin_c": 0.5}
 ROOMS = {
     "camera_carlo": {
         "prefix": "camera_carlo",
@@ -66,7 +68,7 @@ ROOMS = {
         "window": "binary_sensor.finestra_interna_camera_carlo",
         "other_managed": "input_boolean.camera_diego_luisa_pdc_in_gestione",
         "other_split": "climate.camera_diego_luisa_condizionatore_aria_stanza",
-        "config": policy.PdcPolicyConfig(setpoint_min_c=16.0, manual_preset_bypass=True),
+        "config": policy.PdcPolicyConfig(setpoint_min_c=16.0, manual_preset_bypass=True, **LEGACY_TIMES),
     },
     "camera_diego_luisa": {
         "prefix": "camera_diego_luisa",
@@ -74,7 +76,7 @@ ROOMS = {
         "window": "binary_sensor.finestre_interne_camera_diego_luisa",
         "other_managed": "input_boolean.camera_carlo_pdc_in_gestione",
         "other_split": "climate.camera_carlo_condizionatore",
-        "config": policy.PdcPolicyConfig(setpoint_min_c=18.0, manual_preset_bypass=False),
+        "config": policy.PdcPolicyConfig(setpoint_min_c=18.0, manual_preset_bypass=False, **LEGACY_TIMES),
     },
 }
 for key, room in ROOMS.items():

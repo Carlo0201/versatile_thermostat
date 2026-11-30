@@ -20,17 +20,18 @@ from .test_setpoint_modifier import record_commands
 
 @pytest.mark.parametrize(
     ("current", "was_heating", "expected"),
-    [(17.8, True, False), (17.5, True, False), (17.4, True, True), (17.4, False, False), (17.2, False, True), (None, False, None)],
+    [(17.8, True, False), (17.7, True, True), (17.5, True, True), (17.4, True, True), (17.4, False, False), (17.2, False, True), (None, False, None)],
 )
 def test_room_demand(current, was_heating, expected):
     """Demand has different thresholds for starting and stopping."""
     assert room_demand(current, 17.5, was_heating) is expected
 
 
-def test_boost_limit_survives_quantization():
-    """A setpoint on the regulation grid must stay within the boost limit."""
-    assert heating_setpoint(19, 17.8, 0.5) == 18
-    assert heating_setpoint(17.5, 17.8, 0.5) == 17.5
+def test_heating_setpoint_holds_the_valve_open():
+    """Well above the target, on the regulation grid and never above the offset."""
+    assert heating_setpoint(17.5, 0.5) == 22.5
+    assert heating_setpoint(17.8, 0.5) == 22.5
+    assert heating_setpoint(17.5, 0.2) == 22.4
 
 
 async def test_avatto_handoff_and_temperature_changes(hass, skip_send_event, fake_temp_sensor, fake_ext_temp_sensor, fake_underlying_climate):
@@ -56,9 +57,11 @@ async def test_avatto_handoff_and_temperature_changes(hass, skip_send_event, fak
     await send_temperature_change_event(entity, 17.4, now)
     assert valve.last_sent_temperature == standby
     await send_temperature_change_event(entity, 17.2, now)
-    assert valve.last_sent_temperature == 17.5
+    assert valve.last_sent_temperature == 22.5
     await send_temperature_change_event(entity, 17.4, now)
-    assert valve.last_sent_temperature == 17.5
+    assert valve.last_sent_temperature == 22.5
     await send_temperature_change_event(entity, 17.5, now)
+    assert valve.last_sent_temperature == 22.5
+    await send_temperature_change_event(entity, 17.8, now)
     assert valve.last_sent_temperature == standby
     entity.remove_thermostat()

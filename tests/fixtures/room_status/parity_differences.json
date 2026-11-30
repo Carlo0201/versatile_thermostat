@@ -31,6 +31,11 @@
   "fase demand: card=fail integrazione=pass",
   "bloccante: card=boilerValve integrazione=temperature"
  ],
+ "no active valve": [
+  "stato: card=boiler_waiting integrazione=heat_waiting",
+  "motivo: card=boiler_single integrazione=valve_closed",
+  "scadenza: card=1800000900 integrazione=None"
+ ],
  "pdc observe blocked power": [
   "rilascio radiatore (inibizione e PDC): card=unknown integrazione=pass",
   "fase ready: card=unknown integrazione=pass"
@@ -73,7 +78,10 @@
   "bloccante: card=boilerParticipation integrazione=None"
  ],
  "valve unreadable": [
-  "radiatore:valveActive: card=unknown integrazione=fail"
+  "radiatore:valveActive: card=unknown integrazione=fail",
+  "stato: card=boiler_waiting integrazione=heat_waiting",
+  "motivo: card=boiler_single integrazione=valve_closed",
+  "scadenza: card=1800000900 integrazione=None"
  ],
  "window open": [
   "fase demand: card=wait integrazione=pass"

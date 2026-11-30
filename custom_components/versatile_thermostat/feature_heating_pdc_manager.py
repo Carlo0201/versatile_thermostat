@@ -529,6 +529,10 @@ class FeatureHeatingPdcManager:
         """Leave the manual override of a room now."""
         return False if self._runtime is None else await self._runtime.async_resume_automatic(room_key)
 
+    async def async_set_automatic(self, room_key: str, enabled: bool) -> bool:
+        """Persist the automatic PDC preference of a room ("PDC Auto")."""
+        return False if self._runtime is None else await self._runtime.async_set_automatic(room_key, enabled)
+
     @property
     def is_suspended(self) -> bool:
         """The general suspension is active (persisted)."""

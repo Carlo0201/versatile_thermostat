@@ -90,6 +90,9 @@ CODE_POWER_HIGH: Final = "power_high"
 CODE_OTHER_PDC: Final = "other_pdc"
 CODE_SPLIT_BUSY: Final = "split_busy"
 CODE_COOLDOWN: Final = "cooldown"
+# Outdoor temperature guard of the start (active only with a configured minimum).
+CODE_OUTDOOR_MISSING: Final = "outdoor_missing"
+CODE_OUTDOOR_LOW: Final = "outdoor_low"
 # New codes (start guards outside the legacy diagnostic, M3 proposal).
 CODE_RAW_GUARD: Final = "raw_guard"
 CODE_EDGE_CONSUMED: Final = "edge_consumed"
@@ -220,12 +223,17 @@ class PdcPolicyConfig:
     power_budget_w: float = 2600.0
     diagnostic_power_limit_w: float = 1100.0
     stop_power_w: float = 2700.0
+    # A running split stops for power only after ``stop_power_hold_s`` at ``stop_power_w``, at once from ``stop_power_hard_w``.
+    stop_power_hard_w: float = 3200.0
+    stop_power_hold_s: float = 60.0
     schedule_horizon_s: float = 600.0
-    off_cooldown_s: float = 600.0
+    off_cooldown_s: float = 1200.0
     raw_guard_s: float = 600.0
-    min_on_s: float = 600.0
-    stop_margin_c: float = 0.2
-    early_stop_margin_c: float = 0.5
+    min_on_s: float = 1200.0
+    stop_margin_c: float = 0.3
+    # Stops also before ``min_on_s``: never below ``safety_ceiling_c``, never closer than ``safety_margin_c`` to the target.
+    safety_ceiling_c: float = 19.0
+    safety_margin_c: float = 1.0
     window_running_grace_s: float = 120.0
     override_window_open_s: float = 120.0
     override_window_unknown_s: float = 30.0
@@ -238,6 +246,9 @@ class PdcPolicyConfig:
     manual_preset_bypass: bool = False
     start_edge_one_shot: bool = True
     start_settle_delay_s: float = 2.0
+    # Below this outdoor temperature the heat pump is not started (``None``: no guard).
+    outdoor_min_c: float | None = None
+    outdoor_max_age_s: float = 10800.0  # weather entities report seldom
 
     def __post_init__(self) -> None:
         """Reject parameters that would make the decision non-deterministic."""
@@ -251,18 +262,23 @@ class PdcPolicyConfig:
             "power_budget_w",
             "diagnostic_power_limit_w",
             "stop_power_w",
+            "stop_power_hard_w",
+            "stop_power_hold_s",
             "schedule_horizon_s",
             "off_cooldown_s",
             "raw_guard_s",
             "min_on_s",
             "stop_margin_c",
-            "early_stop_margin_c",
+            "safety_ceiling_c",
+            "safety_margin_c",
             "window_running_grace_s",
             "override_window_open_s",
             "override_window_unknown_s",
             "start_settle_delay_s",
+            "outdoor_max_age_s",
         ):
             _finite_number(name, getattr(self, name), minimum=0.0)
+        _optional_number("outdoor_min_c", self.outdoor_min_c)
         _finite_number("setpoint_offset_c", self.setpoint_offset_c)
         low = _finite_number("setpoint_min_c", self.setpoint_min_c)
         high = _finite_number("setpoint_max_c", self.setpoint_max_c)
@@ -384,6 +400,10 @@ class PdcSnapshot:
     radiator_inhibited: bool | None = None
     # None means the radiator does not publish native room-override attributes.
     room_manual_regulation: bool | None = None
+    outdoor: float | None = None
+    outdoor_reported_at: float | None = None
+    # Since when the power has been at ``stop_power_w`` or more (``None``: below, or not tracked).
+    power_high_since: float | None = None
 
     def __post_init__(self) -> None:
         """Validate the snapshot without touching caller data."""
@@ -415,6 +435,9 @@ class PdcSnapshot:
             "power_reported_at",
             "split_changed_at",
             "pdc_setpoint",
+            "outdoor",
+            "outdoor_reported_at",
+            "power_high_since",
         ):
             _optional_number(name, getattr(self, name))
         if not isinstance(self.cycle, PdcCycle):
@@ -525,6 +548,17 @@ def other_pdc_free(snapshot: PdcSnapshot) -> bool:
     return snapshot.other_managed == STATE_OFF and snapshot.other_split_mode == STATE_OFF
 
 
+def _outdoor_known(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig) -> bool:
+    return snapshot.outdoor is not None and _age(now, snapshot.outdoor_reported_at) <= config.outdoor_max_age_s
+
+
+def outdoor_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """Warm enough outside to start (a missing or old reading does not allow it)."""
+    if config.outdoor_min_c is None:
+        return True
+    return _outdoor_known(snapshot, now, config) and snapshot.outdoor >= config.outdoor_min_c
+
+
 def start_core_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
     """Common part of the start templates (also re-checked after each wait)."""
     return (
@@ -534,6 +568,7 @@ def start_core_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = D
         and _gap_ok(snapshot, config)
         and _capacity_ok(snapshot, now, config)
         and other_pdc_free(snapshot)
+        and outdoor_ok(snapshot, now, config)
     )
 
 
@@ -598,6 +633,18 @@ def window_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig
     return not (now - config.window_running_grace_s > changed)
 
 
+def power_exceeded(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """The power protection of a split already running (a missing reading is judged by the callers).
+
+    Without ``power_high_since`` (nobody tracks how long) the threshold acts at once.
+    """
+    p = snapshot.power
+    if p is None or p < config.stop_power_w:
+        return False
+    since = snapshot.power_high_since
+    return p >= config.stop_power_hard_w or since is None or now - since >= config.stop_power_hold_s
+
+
 def keep_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
     """Running protections (stop branch, negated) and the confirmation after HEAT."""
     return (
@@ -606,7 +653,7 @@ def keep_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig =
         and _power_fresh(snapshot, now, config)
         and window_running_ok(snapshot, now, config)
         and snapshot.power is not None
-        and snapshot.power < config.stop_power_w
+        and not power_exceeded(snapshot, now, config)
         and snapshot.pdc_mode == STATE_HEAT
         and snapshot.split_mode == STATE_HEAT
     )
@@ -624,13 +671,20 @@ def target_lowered(snapshot: PdcSnapshot) -> bool:
     return target is not None and start is not None and target < start and t is not None and t >= target
 
 
+def safety_ceiling(target: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> float:
+    """Room temperature that stops the split even during the minimum run."""
+    return max(config.safety_ceiling_c, target + config.safety_margin_c)
+
+
 def thermal_stop(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
-    """Ordinary, early and lowered-target stop (requires a non-future, fresh sample)."""
+    """Safety ceiling or lowered target at any time; target reached only after the minimum run (fresh sample)."""
     t, target = snapshot.temperature, snapshot.target
     if t is None or target is None or not 0 <= _age(now, snapshot.temperature_reported_at) <= config.temperature_max_age_s:
         return False
     eps = config.comparison_epsilon_c
-    return t >= target + config.early_stop_margin_c - eps or (minimum_on_done(snapshot, now, config) and t >= target + config.stop_margin_c - eps) or target_lowered(snapshot)
+    if t >= safety_ceiling(target, config) - eps or target_lowered(snapshot):
+        return True
+    return minimum_on_done(snapshot, now, config) and t >= target + config.stop_margin_c - eps
 
 
 def split_setpoint(target: float | None, config: PdcPolicyConfig = DEFAULT_CONFIG) -> float | None:
@@ -645,7 +699,7 @@ def stop_reason(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEF
     """Journal reason of a stop, in the exact baseline order."""
     t, target, p = snapshot.temperature, snapshot.target, snapshot.power
     eps = config.comparison_epsilon_c
-    if p is not None and p >= config.stop_power_w:
+    if power_exceeded(snapshot, now, config):
         return STOP_POWER_LIMIT
     if snapshot.window != STATE_OFF:
         return STOP_WINDOW
@@ -668,7 +722,7 @@ def stop_reason(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEF
     start = snapshot.cycle.target
     if start is not None and target < start and t >= target:
         return STOP_TARGET_LOWERED
-    if t >= target + config.early_stop_margin_c - eps:
+    if t >= safety_ceiling(target, config) - eps:
         return STOP_TEMPERATURE_LIMIT
     if t >= target + config.stop_margin_c - eps:
         return STOP_TARGET_REACHED
@@ -703,7 +757,7 @@ def override_protection_stop(snapshot: PdcSnapshot, now: float, config: PdcPolic
     if snapshot.override != STATE_ON or snapshot.split_mode not in SPLIT_ACTIVE_MODES:
         return False
     p = snapshot.power
-    if p is None or p < 0 or p >= config.stop_power_w or _age(now, snapshot.power_reported_at) > config.power_max_age_s or snapshot.central_mode == config.central_stopped_mode:
+    if p is None or p < 0 or power_exceeded(snapshot, now, config) or _age(now, snapshot.power_reported_at) > config.power_max_age_s or snapshot.central_mode == config.central_stopped_mode:
         return True
     changed = 0.0 if snapshot.window_changed_at is None else snapshot.window_changed_at
     if snapshot.window == STATE_ON and now - config.override_window_open_s > changed:
@@ -739,6 +793,8 @@ def diagnostic_codes(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig 
         (CODE_TEMPERATURE_MISSING, t is None or target is None or _age(now, snapshot.temperature_reported_at) > config.temperature_max_age_s),
         (CODE_AT_TARGET, t is not None and target is not None and t >= target),
         (CODE_SMALL_GAP, t is not None and target is not None and target - t < config.start_gap_c - eps),
+        (CODE_OUTDOOR_MISSING, config.outdoor_min_c is not None and not _outdoor_known(snapshot, now, config)),
+        (CODE_OUTDOOR_LOW, config.outdoor_min_c is not None and _outdoor_known(snapshot, now, config) and snapshot.outdoor < config.outdoor_min_c),
         (CODE_POWER_MISSING, p is None or _age(now, snapshot.power_reported_at) > config.power_max_age_s or (p is not None and p < 0)),
         (CODE_POWER_HIGH, p is not None and p > config.diagnostic_power_limit_w),
         (CODE_OTHER_PDC, snapshot.other_managed == STATE_ON or (has_value(snapshot.other_split_mode) and snapshot.other_split_mode != STATE_OFF)),
@@ -861,6 +917,10 @@ def _next_deadline(snapshot: PdcSnapshot, n: float, config: PdcPolicyConfig, rea
         add(snapshot.temperature_reported_at + config.temperature_max_age_s)
     if snapshot.power_reported_at is not None:
         add(snapshot.power_reported_at + config.power_max_age_s)
+    if snapshot.power_high_since is not None:
+        add(snapshot.power_high_since + config.stop_power_hold_s)
+    if config.outdoor_min_c is not None and snapshot.outdoor_reported_at is not None:
+        add(snapshot.outdoor_reported_at + config.outdoor_max_age_s)
     if snapshot.managed == STATE_ON:
         if snapshot.window == STATE_ON and snapshot.window_changed_at is not None:
             add(snapshot.window_changed_at + config.window_running_grace_s)
@@ -931,6 +991,15 @@ def _build_conditions(
     power_age = _age(n, snapshot.power_reported_at)
     boolean("power_data", _power_fresh(snapshot, n, config), CODE_POWER_MISSING, power_age, f"<={_format_number(config.power_max_age_s)}", unknown=True, unit="s")
 
+    if config.outdoor_min_c is not None:
+        expected = f">={_format_number(config.outdoor_min_c)}"
+        if running:
+            add("outdoor_temperature", CONDITION_NA, unit="°C")
+        elif not _outdoor_known(snapshot, n, config):
+            add("outdoor_temperature", CONDITION_UNKNOWN, CODE_OUTDOOR_MISSING, None, expected, unit="°C")
+        else:
+            boolean("outdoor_temperature", outdoor_ok(snapshot, n, config), CODE_OUTDOOR_LOW, snapshot.outdoor, expected, unit="°C")
+
     gap = None if snapshot.temperature is None or snapshot.target is None else snapshot.target - snapshot.temperature
     if running:
         for cid, unit in (
@@ -946,15 +1015,15 @@ def _build_conditions(
         ):
             add(cid, CONDITION_NA, unit=unit)
         boolean("window_running", window_running_ok(snapshot, n, config), CODE_WINDOW, snapshot.window, "off|on<=grace", unknown=not has_value(snapshot.window))
-        boolean(
-            "power_stop",
-            snapshot.power is not None and snapshot.power < config.stop_power_w,
-            CODE_POWER_HIGH,
-            snapshot.power,
-            f"<{_format_number(config.stop_power_w)}",
-            unknown=snapshot.power is None,
-            unit="W",
-        )
+        power_limit = f"<{_format_number(config.stop_power_w)}"
+        if snapshot.power is None:
+            add("power_stop", CONDITION_UNKNOWN, CODE_POWER_HIGH, None, power_limit, unit="W")
+        elif snapshot.power < config.stop_power_w:
+            add("power_stop", CONDITION_PASS, None, snapshot.power, power_limit, unit="W")
+        elif power_exceeded(snapshot, n, config):
+            add("power_stop", CONDITION_FAIL, CODE_POWER_HIGH, snapshot.power, power_limit, unit="W")
+        else:  # above the limit, the hold time is running
+            add("power_stop", CONDITION_WAIT, CODE_POWER_HIGH, snapshot.power, power_limit, snapshot.power_high_since + config.stop_power_hold_s, "W")
         boolean(
             "split_heat",
             snapshot.pdc_mode == STATE_HEAT and snapshot.split_mode == STATE_HEAT,

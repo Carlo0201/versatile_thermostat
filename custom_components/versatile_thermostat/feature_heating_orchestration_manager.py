@@ -137,6 +137,16 @@ from .heating_boiler_command import (
     update_settling,
     COMMAND_OFF,
 )
+from .heating_boiler_pdc_hold import manual_request, pdc_hold
+from .heating_boiler_relay_guard import (
+    ALARM_CLEARED,
+    ALARM_STUCK,
+    GUARD_OK,
+    RelayGuardInputs,
+    RelayGuardState,
+    RelayGuardStep,
+    guard_step,
+)
 from .heating_boiler_policy import (
     BoilerCycle,
     BoilerDecision,
@@ -163,6 +173,8 @@ STARTUP_ERROR_TTL_S = 60.0
 LOGBOOK_ENTRY_MESSAGE = "message"  # same key as homeassistant.components.logbook (not imported: optional component)
 LOGBOOK_PREFIX = "OIKOS_HEATING_V1|"
 LOGBOOK_NAME = "Caldaia"
+EVENT_RELAY_ALARM = "versatile_thermostat_boiler_relay_alarm"
+RELAY_NOTIFICATION_ID = "versatile_thermostat_boiler_relay"
 
 Publisher = Callable[[str, dict[str, Any]], None]
 
@@ -346,6 +358,10 @@ class FeatureHeatingOrchestrationManager:
         self._send_task: asyncio.Task | None = None
         self._send_mode: str | None = None
         self._send_seq = 0
+        # Safety guard of the master relay (independent of the command requests and their budget).
+        self._guard = RelayGuardState()
+        self._guard_status = GUARD_OK
+        self._guard_task: asyncio.Task | None = None
         self._budget: tuple = ()  # per-mode send budget, persisted with the command record
         self._abandon_streak = 0  # consecutive abandoned sends: at most one immediate re-evaluation
         self._inflight_id: int | None = None  # send id of the request whose service call is running
@@ -701,6 +717,11 @@ class FeatureHeatingOrchestrationManager:
             await asyncio.wait({task}, timeout=STORE_FLUSH_TIMEOUT_S)
         self._send_task = None
         self._send_mode = None
+        guard_task = self._guard_task
+        if guard_task is not None and not guard_task.done() and guard_task is not asyncio.current_task():
+            guard_task.cancel()
+            await asyncio.wait({guard_task}, timeout=STORE_FLUSH_TIMEOUT_S)
+        self._guard_task = None
         if self.room_manager is not None:
             await self.room_manager.stop()
         if self._save_tasks:
@@ -880,16 +901,35 @@ class FeatureHeatingOrchestrationManager:
     def _compute(self, now: float) -> EvaluationResult:
         """Collector + M1 on one snapshot and one clock value. Pure with respect to the manager."""
         assert self._config is not None
+        manual_keys, hold_keys = self._manual_and_hold(now)
         collection = collect_boiler_inputs(
             self._hass.states,
             self._config,
             now,
             temperature_unit=self._hass.config.units.temperature_unit,
             local_tz=dt_util.get_default_time_zone(),
-            manual_room_keys=self.room_manager.manual_rooms(max_age_s=120) if self.room_manager else frozenset(),
+            manual_room_keys=manual_keys,
+            pdc_hold_room_keys=hold_keys,
         )
         decision = evaluate_boiler(build_policy_snapshot(collection), self._cycle, now)
         return EvaluationResult(now=now, collection=collection, decision=decision)
+
+    def _manual_and_hold(self, now: float) -> tuple[frozenset[str], frozenset[str]]:
+        """Rooms whose manual override starts the boiler, and rooms waiting for their heat pump to decide."""
+        if self.room_manager is None:
+            return frozenset(), frozenset()
+        config = self._config
+        master = self._hass.states.get(config.master_entity_id) if config is not None and config.master_entity_id else None
+        manual: set[str] = set()
+        hold: set[str] = set()
+        for key, started_at in self.room_manager.manual_started_at().items():
+            view = self.pdc_state_provider(key) if self.pdc_state_provider is not None else None
+            if manual_request(started_at, now, view is not None):
+                manual.add(key)
+            # Only a start is delayed: a boiler already on is never switched off by this.
+            if master is not None and master.state == COMMAND_OFF and pdc_hold(started_at, now, view):
+                hold.add(key)
+        return frozenset(manual), frozenset(hold)
 
     def _external_owners_now(self) -> tuple[ExternalOwner, ...]:
         config = self._config
@@ -972,6 +1012,12 @@ class FeatureHeatingOrchestrationManager:
             self._control_status = CONTROL_INACTIVE
             self._ownership = Ownership(False, None, self._external_owners_now())  # never claim an ownership that was not verified
 
+        guard: RelayGuardStep | None = None
+        try:
+            guard = self._relay_guard(result)
+        except Exception as err:  # noqa: BLE001 - the guard never stops the evaluation
+            _LOGGER.exception("%s - relay guard failed: %s", self, err)
+
         try:
             self._publish_result(result)
         except Exception as err:  # noqa: BLE001 - a publication error never blocks the command
@@ -984,12 +1030,119 @@ class FeatureHeatingOrchestrationManager:
             if result.decision.deadline is not None:
                 deadlines.append(result.decision.deadline)
             self._deadline_timer.schedule(min(deadlines, default=None), now)
-            self._command_timer.schedule(None if step is None else step.wake_at, now)
+            wakes = [at for at in (None if step is None else step.wake_at, None if guard is None else guard.wake_at) if at is not None]
+            self._command_timer.schedule(min(wakes, default=None), now)
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("%s - scheduling failed: %s", self, err)
 
         if step is not None and step.send is not None:
             self._launch_send(step)
+        if guard is not None:
+            if guard.alarm is not None:
+                self._relay_alarm(guard.alarm)
+            if guard.send is not None:
+                self._launch_guard_send(guard.send)
+
+    # -------------------------------------------------------------- relay guard
+
+    def _master_action(self) -> str | None:
+        config = self._config
+        state = self._hass.states.get(config.master_entity_id) if config is not None and config.master_entity_id else None
+        action = None if state is None else state.attributes.get("hvac_action")
+        return None if action is None else str(action)
+
+    @callback
+    def _relay_guard(self, result: EvaluationResult) -> RelayGuardStep | None:
+        """What the relay does against what is wanted (control only, after the settling)."""
+        if self.mode != MODE_CONTROL or not self._settling.settled or self._hass.is_stopping:
+            return None
+        step = guard_step(
+            self._guard,
+            RelayGuardInputs(
+                now=result.now,
+                action=result.decision.action,
+                master_mode=result.master_mode,
+                relay_action=self._master_action(),
+                record=self._record,
+                owner=self._ownership.is_owner,
+            ),
+        )
+        if step.send is not None and self._guard_task is not None and not self._guard_task.done():
+            return None  # the previous send is still running: the same decision is taken again later
+        self._guard = step.state
+        self._guard_status = step.status
+        return step
+
+    @callback
+    def _launch_guard_send(self, mode: str) -> None:
+        if not self._running:
+            return
+        task = self._hass.async_create_task(self._async_guard_send(self._epoch, mode), name=f"vtherm boiler relay guard {mode}")
+        self._guard_task = None if task.done() else task
+
+    async def _async_guard_send(self, epoch: int, mode: str) -> None:
+        config = self._config
+        async with self._send_lock:
+            if config is None or not self._can_send(epoch):
+                return
+            # The wait for the lock may have been long: a new heat demand wins over the guard.
+            try:
+                result = self._compute(self._clock())
+            except Exception:  # noqa: BLE001 - an off is safe anyway, a heat is not sent blindly
+                _LOGGER.exception("%s - relay guard cannot revalidate", self)
+                if mode == COMMAND_HEAT:
+                    return
+            else:
+                if result.decision.action == COMMAND_HEAT or result.master_mode not in MASTER_KNOWN_MODES:
+                    return
+                # First half of a pulse: only while the relay still reports heating.
+                if mode == COMMAND_HEAT and self._master_action() != "heating":
+                    return
+            _LOGGER.warning("%s - relay guard: climate.set_hvac_mode %s on %s", self, mode, config.master_entity_id)
+            self._log_relay(f"sent|{mode}|attempt={self._guard.attempts}")
+            try:
+                async with asyncio.timeout(SERVICE_TIMEOUT_S):
+                    await self._hass.services.async_call("climate", "set_hvac_mode", {"entity_id": config.master_entity_id, "hvac_mode": mode}, blocking=True)
+            except Exception as err:  # noqa: BLE001 - retried by the guard on its own cadence
+                _LOGGER.error("%s - relay guard command %s failed: %s", self, mode, err)
+        self.async_request_evaluation()
+
+    @callback
+    def _log_relay(self, detail: str) -> None:
+        config = self._config
+        if config is None or config.master_entity_id is None:
+            return
+        self._hass.bus.async_fire(
+            EVENT_LOGBOOK_ENTRY,
+            {ATTR_NAME: LOGBOOK_NAME, LOGBOOK_ENTRY_MESSAGE: f"{LOGBOOK_PREFIX}boiler_relay|{detail}", ATTR_DOMAIN: "climate", ATTR_ENTITY_ID: config.master_entity_id},
+        )
+
+    @callback
+    def _relay_alarm(self, alarm: str) -> None:
+        """Logbook, event for automations and a persistent notification."""
+        config = self._config
+        master = None if config is None else config.master_entity_id
+        messages = {
+            ALARM_CLEARED: "Il relè del termostato master ora risulta fermo. Controlla comunque il radiatore.",
+            ALARM_STUCK: (
+                "ATTENZIONE: il termostato master continua a scaldare anche dopo i tentativi di spegnimento. "
+                "Spegni la caldaia o il termostato a mano."
+            ),
+        }
+        message = messages.get(alarm, "Il termostato master sta scaldando senza richiesta di calore: spegnimento forzato in corso.")
+        report = _LOGGER.warning if alarm == ALARM_CLEARED else _LOGGER.error
+        report("%s - relay guard %s on %s", self, alarm, master)
+        self._log_relay(alarm)
+        self._hass.bus.async_fire(EVENT_RELAY_ALARM, {ATTR_ENTITY_ID: master, "alarm": alarm})
+        self._hass.async_create_task(self._async_notify(f"{message} ({master})"), name="vtherm boiler relay notification")
+
+    async def _async_notify(self, message: str) -> None:
+        try:
+            await self._hass.services.async_call(
+                "persistent_notification", "create", {"notification_id": RELAY_NOTIFICATION_ID, "title": "Caldaia", "message": message}
+            )
+        except Exception as err:  # noqa: BLE001 - a missing notification never stops the guard
+            _LOGGER.error("%s - cannot create the relay notification: %s", self, err)
 
     # ------------------------------------------------------------ control plane
 
@@ -1219,6 +1372,8 @@ class FeatureHeatingOrchestrationManager:
         owner = OWNER_OBSERVER
         if self.mode == MODE_CONTROL:
             control = command_diagnostics(self._record, self._ownership, self._control_status)
+            control["relay_guard"] = {"status": self._guard_status, "since": self._guard.since, "attempts": self._guard.attempts}
+            control["master_action"] = self._master_action()
             if self._ownership.is_owner:
                 owner = OWNER_CONTROLLER
         elif self._config is not None and self._config.external_owner_entity_ids:

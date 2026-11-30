@@ -380,6 +380,21 @@ def test_waiting_for_the_boiler_reports_the_specific_reason_and_deadline():
     assert result.source == "radiator"
 
 
+def test_a_room_with_every_valve_closed_is_not_waiting_for_the_boiler():
+    """Another room keeps the boiler countdown running; the living room has closed valves only."""
+    closed = {"state": "heat", "attributes": {"hvac_action": "idle"}}
+    states = snapshot(**{COUNT: {"state": "1", "attributes": {"active_device_ids": ["climate.v_bed"]}},
+                         "climate.v_liv_1": closed, "climate.v_liv_2": closed,
+                         "climate.vt_living": vtherm(["climate.v_liv_1", "climate.v_liv_2"], hvac_action="idle")})
+    result, _, _ = run(states)
+    assert (result.heat_state, result.reason, result.deadline) == ("heat_waiting", "valve_closed", None)
+    assert (result.blocker.id, result.blocker.reason_code) == ("valve_active", "no_active_valve")
+    boiler_on, _, _ = run({**states, MASTER: {"state": "heat"}})
+    assert (boiler_on.heat_state, boiler_on.reason) == ("heat_waiting", "valve_closed")
+    no_demand, _, _ = run({**states, "climate.vt_living": vtherm(["climate.v_liv_1"], current=20.0, demand=False, hvac_action="idle")})
+    assert no_demand.reason == "at_target"
+
+
 def test_at_target_and_small_gap_and_regulating():
     at_target, _, _ = run(snapshot(**{"climate.vt_living": vtherm(["climate.v_liv_1"], current=20.0, demand=None, hvac_action="idle")}))
     assert (at_target.heat_state, at_target.reason) == ("at_target", "at_target")

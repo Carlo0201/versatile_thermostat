@@ -19,6 +19,7 @@ from homeassistant.components.climate import (
 )
 
 from .avatto import heating_setpoint, room_demand
+from .calibration_resync import CalibrationSync, offset_in_reading, resync_due
 from .base_thermostat import BaseThermostat, ConfigData
 from .commons import round_to_nearest, write_event_log
 from .pi_algorithm import PITemperatureRegulator
@@ -87,6 +88,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         self._last_regulation_change = None  # NowClass.get_now(hass)
         self._sync_entity_list: list[str] = []
         self._sync_with_calibration: bool = False
+        self._calibration_syncs: dict[str, CalibrationSync] = {}  # by sync entity, in RAM: startup syncs again
 
         # super.__init__ calls post_init at the end. So it must be called after regulation initialization
         super().__init__(hass, unique_id, name, entry_infos)
@@ -323,9 +325,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         if self._setpoint_modifiers:
             new_regulated_temp = self._adjust_regulated_temperature(new_regulated_temp, regulation_step, _command_cause)
         if self._avatto_demand is True:
-            new_regulated_temp = heating_setpoint(
-                round_to_nearest(new_regulated_temp, regulation_step), self.target_temperature, regulation_step
-            )
+            new_regulated_temp = heating_setpoint(self.target_temperature, regulation_step)
 
         _LOGGER.info(
             "%s - Regulated temp have changed to %.1f. Resend it to underlyings",
@@ -1280,6 +1280,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         # Send the regulated temperature to the underlyings
         await self._send_regulated_temperature(force=force, _command_cause=_command_cause)
 
+        # A TRV can drift while the room sensor stays still: recompute its calibration (rate limited)
+        if self._sync_with_calibration:
+            await self.synchronize_device_temperature(only_drifted=True)
+
         if self._auto_fan_mode and self._auto_fan_mode != CONF_AUTO_FAN_NONE:
             await self._send_auto_fan_mode()
 
@@ -1314,8 +1318,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
         return ret
 
-    async def synchronize_device_temperature(self):
-        """Synchronize the device temperature by sending the offset calibration"""
+    async def synchronize_device_temperature(self, only_drifted: bool = False):
+        """Synchronize the device temperature by sending the offset calibration.
+
+        ``only_drifted``: only the calibrations whose TRV reading changed since the last computation (periodic cycle)."""
 
         if not self.has_sync_entities:
             return
@@ -1364,9 +1370,13 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                 offset = None
                 local_temp = under.underlying_current_temperature
                 current_offset = get_safe_float(self._hass, sync_entity_id)
+                if only_drifted and not resync_due(self._calibration_syncs.get(sync_entity_id), local_temp, self.last_temperature_measure, self.now):
+                    continue
                 if local_temp is not None and room_temp is not None and current_offset is not None:
-                    val = round_to_nearest(room_temp - (local_temp - current_offset), step_sync_entity)
+                    reading_offset = offset_in_reading(self._calibration_syncs.get(sync_entity_id), local_temp, current_offset)
+                    val = round_to_nearest(room_temp - (local_temp - reading_offset), step_sync_entity)
                     offset = min(max_sync_entity, max(min_sync_entity, val))
+                    self._calibration_syncs[sync_entity_id] = CalibrationSync(local_temp, self.now, reading_offset, offset)
 
                     _LOGGER.debug(
                         "%s - Synchronize device temperature for entity %s: local_temp=%.2f, room_temp=%.2f, current_offset=%.2f -> new offset=%.2f",
@@ -1379,7 +1389,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     )
                     if offset != current_offset:
                         await under.send_value_to_number(sync_entity_id, offset)
-            elif room_temp is not None:
+            elif room_temp is not None and not only_drifted:
                 # Send the new temperature directly
                 val = round_to_nearest(room_temp, step_sync_entity)
                 val = min(max_sync_entity, max(min_sync_entity, val))

@@ -191,7 +191,7 @@ def test_the_translations_of_the_pdc_exist_with_the_same_keys_in_italian_and_eng
             for step in PDC_STEPS:
                 assert step in steps and steps[step]["title"]
             assert set(steps["heating_pdc_rooms"]["menu_options"]) == {"heating_pdc_add_room", "heating_pdc_remove_room", "heating_pdc_rooms_done"}
-            assert set(steps["heating_pdc"]["data"]) == {"pdc_mode", "power_entity_id", "central_mode_entity_id"}
+            assert set(steps["heating_pdc"]["data"]) == {"pdc_mode", "power_entity_id", "central_mode_entity_id", "outdoor_entity_id", "outdoor_min_c"}
             assert set(steps["heating_pdc_control_confirm"]["data"]) == {"confirm_pdc_control"}
             assert "{rooms}" in steps["heating_pdc_control_confirm"]["description"]
         # The selector labels all three modes; runtime availability is tested in the flow.
@@ -223,6 +223,10 @@ def test_every_form_field_and_every_error_code_of_the_pdc_flow_is_translated():
         c.KEY_EXTERNAL_OWNERS,
         c.KEY_SETPOINT_MIN,
         c.KEY_MANUAL_BYPASS,
+        c.KEY_COMFORT,
+        c.KEY_COMFORT_DISPLAY,
+        c.KEY_COMFORT_BEEP,
+        c.KEY_COMFORT_OWNERS,
     }
     for section in ("config", "options"):
         assert room_fields <= set(en[section]["step"]["heating_pdc_add_room"]["data"])

@@ -423,6 +423,24 @@ pdc_resume_automatic:
             selector:
                 text:
 
+pdc_set_automatic:
+    name: Enable or disable the automatic heat pump
+    description: Store a room's "heat pump automatic" preference in the integration. A running session is returned to the radiator when disabled.
+    fields:
+        room_key:
+            name: Room key
+            description: Room key configured in the heat pump orchestration options.
+            required: true
+            example: camera_carlo
+            selector:
+                text:
+        enabled:
+            name: Enabled
+            description: Whether the heat pump may be selected automatically.
+            required: true
+            selector:
+                boolean:
+
 download_logs:
     name: Download logs
     description: Collect and download filtered logs for a VTherm entity.

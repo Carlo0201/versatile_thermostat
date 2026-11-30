@@ -54,7 +54,7 @@ spec.loader.exec_module(v)
 v.policy = pkg_policy
 for room in v.ROOMS.values():
     old = room["config"]
-    room["config"] = pkg_policy.PdcPolicyConfig(setpoint_min_c=old.setpoint_min_c, manual_preset_bypass=old.manual_preset_bypass)
+    room["config"] = pkg_policy.PdcPolicyConfig(setpoint_min_c=old.setpoint_min_c, manual_preset_bypass=old.manual_preset_bypass, **v.LEGACY_TIMES)
 
 
 def room_config(room: dict[str, Any], other: dict[str, Any]) -> tuple[Any, Any]:

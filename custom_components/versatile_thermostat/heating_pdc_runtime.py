@@ -39,6 +39,14 @@ from dataclasses import dataclass, field, replace
 from uuid import uuid4
 from typing import Any, Final, Protocol
 
+from .heating_pdc_comfort import (
+    POWER_LIMIT_W as COMFORT_POWER_LIMIT_W,
+    ComfortEntities,
+    ComfortMemory,
+    ComfortView,
+    has_work,
+    run_comfort,
+)
 from .heating_pdc_collector import (
     MODE_CONTROL,
     MODE_DISABLED,
@@ -63,6 +71,7 @@ from .heating_pdc_collector import (
     json_safe,
     lookup,
     radiator_released_while_running,
+    as_number,
     read_inhibition,
     read_other_view,
     to_timestamp,
@@ -287,6 +296,7 @@ class _Room:
     suspend_state: str = SUSPENSION_NONE
     suspend_attempts: int = 0
     emergency_last: float | None = None
+    power_high_since: float | None = None  # RAM only: after a restart the hold time starts again
     last_sync: tuple[Any, ...] | None = None
     last_state: str = STATE_STARTING
     last_attributes: dict[str, Any] = field(default_factory=dict)
@@ -298,6 +308,9 @@ class _Room:
     classify_cancels: list[Callable[[], None]] = field(default_factory=list)
     owner_soft_since: float | None = None
     owner_notified: bool = False
+    automatic_native: bool | None = None  # persisted preference ("PDC Auto"); a configured helper stays authoritative
+    comfort: ComfortMemory = field(default_factory=ComfortMemory)
+    comfort_task: asyncio.Future[Any] | None = None
 
 
 class PdcRuntime:
@@ -426,6 +439,10 @@ class PdcRuntime:
                     mirror.cancel()
                     pending.append(mirror)
             room.mirror_workers.clear()
+            comfort, room.comfort_task = room.comfort_task, None
+            if comfort is not None and not comfort.done():
+                comfort.cancel()
+                pending.append(comfort)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         if self._save_needed:
@@ -509,6 +526,7 @@ class PdcRuntime:
                 "managed_changed_at": room.managed_changed_at,
                 "register": {k: [e.value, e.expires_at] for k, e in room.register.effects.items()},
                 "resume_pending": room.resume_pending,
+                "automatic": room.automatic_native,
             }
         susp = self._suspension
         return json_safe(
@@ -629,6 +647,8 @@ class PdcRuntime:
                     effects[field_key] = ExpectedEffect(pair[0], expires)
         room.register = ExpectedRegister(effects)
         room.resume_pending = item.get("resume_pending") is True
+        automatic = item.get("automatic")
+        room.automatic_native = automatic if isinstance(automatic, bool) else None
 
     def _reconcile_reservation(self) -> None:
         """A reservation without a live holder (idle transaction, other token) would block the other PDC forever: drop it."""
@@ -657,6 +677,7 @@ class PdcRuntime:
             managed=self._managed_of(room),
             managed_changed_at=room.managed_changed_at,
             cycle=room.cycle,
+            automatic=None if room.cfg.automatic_entity_id else (STATE_ON if self._automatic_enabled(room) else STATE_OFF),
         )
 
     def _other_view(self, states: Mapping[str, Any], room: _Room) -> PdcOtherView:
@@ -682,9 +703,20 @@ class PdcRuntime:
                 room.cycle = parse_pdc_cycle(update)
                 self._save_needed = True
                 collection = collect_pdc_snapshot(states, room.cfg, self._config, local=self._local_inputs(room, now), other=self._other_view(states, room))
+        collection = replace(collection, snapshot=self._track_power(room, collection.snapshot, now))
         room.snapshot = collection.snapshot
         room.split_action = collection.split_action
         return collection
+
+    def _track_power(self, room: _Room, snapshot: PdcSnapshot, now: float) -> PdcSnapshot:
+        """Remember since when the power has been over the stop threshold (``control`` only)."""
+        if self._config.mode != MODE_CONTROL:
+            return snapshot
+        if snapshot.power is None or snapshot.power < room.cfg.policy.stop_power_w:
+            room.power_high_since = None
+        elif room.power_high_since is None or room.power_high_since > now:
+            room.power_high_since = now
+        return replace(snapshot, power_high_since=room.power_high_since)
 
     def _seed_cycle(self, room: _Room, states: Mapping[str, Any]) -> None:
         """Once: take the cycle of the legacy helper (read only) when the runtime has none."""
@@ -849,8 +881,10 @@ class PdcRuntime:
                 if self._only_clock_errors():
                     self._schedule_wake(room, now + CLOCK_RECHECK_S, now)  # the clock may be corrected: look again, do not wait for a restart
                 return  # A corrupt store may contain ownership we cannot reconstruct.
+            self._seed_automatic(room)  # saved at the end of the pass (or when the runtime stops)
             room.blocked_by = self._blocked_by(room)
             if room.blocked_by:
+                self._cancel_comfort(room)
                 self._note_blocked(room, now)
                 self._publish_blocked(room, now)
                 return
@@ -953,6 +987,8 @@ class PdcRuntime:
         room.tx, self._reservation = step.transaction, step.reservation
         if changed:
             self._on_tx_changed(room, old_tx, now)
+        if room.tx.phase != PHASE_RUNNING or room.tx.token != old_tx.token:
+            self._cancel_comfort(room)  # another session, or the session is ending
         if step.commands or changed:
             await self._save()
         if step.commands:
@@ -1322,6 +1358,7 @@ class PdcRuntime:
             if is_user_command(user_id, service, targets, (room.cfg.split_entity_id, room.cfg.pdc_entity_id)):
                 if not self._suspension.active:  # during the suspension the command is undone, not adopted
                     room.override = start_override(room.override, now, SOURCE_USER_COMMAND, PROVENANCE_USER)
+                    self._cancel_comfort(room)
                     self._save_needed = True
                     self._mirror_override(room)
                 self.request_evaluation(room.cfg.room_key)
@@ -1333,6 +1370,9 @@ class PdcRuntime:
         if self._config.mode == MODE_CONTROL:
             for room in self._rooms.values():
                 if entity_id == room.cfg.split_entity_id:
+                    before = None if old_state is None else lookup({entity_id: old_state}, entity_id).state
+                    if new_state is not None and before != "heat" and lookup({entity_id: new_state}, entity_id).state == "heat":
+                        room.comfort.refresh_display = True
                     self._classify_later(room, old_state, new_state)
         self.request_evaluation()
 
@@ -1364,6 +1404,7 @@ class PdcRuntime:
                 room.override = start_override(room.override, now, SOURCE_DEVICE_FOUND_RUNNING, PROVENANCE_UNKNOWN)
                 started = True
             if started:
+                self._cancel_comfort(room)
                 self._save_needed = True
                 self._mirror_override(room)
             self.request_evaluation(room.cfg.room_key)
@@ -1468,6 +1509,142 @@ class PdcRuntime:
         self.request_evaluation(room_key)
         return True
 
+    # ------------------------------------------------- automatic preference ("PDC Auto")
+
+    def _automatic_enabled(self, room: _Room) -> bool:
+        """The preference without a helper: the persisted value, else the explicit option, else off (never enabled by default)."""
+        return room.automatic_native if room.automatic_native is not None else room.cfg.automatic_enabled is True
+
+    def _seed_automatic(self, room: _Room) -> bool:
+        """While a helper is configured its confirmed value is copied, so that unlinking it later keeps the user's choice."""
+        if self._config.mode != MODE_CONTROL or not room.cfg.automatic_entity_id:
+            return False
+        state = lookup(self._ports.states(), room.cfg.automatic_entity_id).state
+        if state not in (STATE_ON, STATE_OFF) or room.automatic_native is (state == STATE_ON):
+            return False
+        room.automatic_native = state == STATE_ON
+        self._save_needed = True
+        return True
+
+    def _automatic_attributes(self, room: _Room) -> dict[str, Any]:
+        helper = room.cfg.automatic_entity_id
+        control = self._config.mode == MODE_CONTROL
+        if helper:
+            state = lookup(self._ports.states(), helper).state
+            enabled = True if state == STATE_ON else (False if state == STATE_OFF else None)
+            source = "helper"
+        else:
+            enabled = self._automatic_enabled(room) if control else None
+            source = "native" if room.automatic_native is not None else "config"
+        writable = control and (not helper or helper.split(".", 1)[0] in ("input_boolean", "switch"))
+        return {"enabled": enabled, "source": source, "stored": room.automatic_native, "writable": writable}
+
+    async def async_set_automatic(self, room_key: str, enabled: bool) -> bool:
+        """Enable or disable the automatic PDC of a room and persist it. ``False``: nothing was changed.
+
+        While a helper is still configured it stays authoritative, so it is written too. Disabling a
+        running session lets the policy return it through the normal safe path.
+        """
+        room = self._rooms.get(room_key)
+        if room is None or not isinstance(enabled, bool) or not self.is_controlling or self._load_errors:
+            return False
+        helper = room.cfg.automatic_entity_id
+        if helper:
+            domain = helper.split(".", 1)[0]
+            if domain not in ("input_boolean", "switch") or lookup(self._ports.states(), helper).state not in (STATE_ON, STATE_OFF):
+                return False
+            try:
+                await self._ports.call_service(domain, "turn_on" if enabled else "turn_off", {"entity_id": helper})
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("PDC runtime: cannot write %s: %s", helper, err)
+                return False
+        previous = room.automatic_native
+        room.automatic_native = enabled
+        if not await self._save() and not helper:
+            room.automatic_native = previous  # never report a choice that a restart would forget
+            return False
+        room.ctx = EMPTY_CONTEXT
+        self.request_evaluation(room_key)
+        return True
+
+    # ----------------------------------------------------------------- comfort profile
+
+    def _comfort_blockers(self, room: _Room) -> tuple[str, ...]:
+        states = self._ports.states()
+        return tuple(e for e in room.cfg.comfort_owner_entity_ids if lookup(states, e).state != STATE_OFF)
+
+    def _comfort_view(self, room: _Room, token: int) -> ComfortView | None:
+        """A fresh read of the preconditions of the profile: only an automatic native session, confirmed running."""
+        cfg = room.cfg
+        if not cfg.comfort_profile or not self.is_controlling or self._load_errors or self._suspension.active:
+            return None
+        if self._blocked_by(room) or self._comfort_blockers(room):
+            return None
+        tx = room.tx
+        if room.override.active or room.resume_pending or tx.token != token or tx.phase != PHASE_RUNNING or tx.manual:
+            return None
+        now = self._ports.now()
+        states = self._ports.states()
+        # a pure read: the cycle bookkeeping of ``_collect`` is not touched
+        snapshot = collect_pdc_snapshot(states, cfg, self._config, local=self._local_inputs(room, now), other=self._other_view(states, room)).snapshot
+        if snapshot.automatic != STATE_ON or snapshot.split_mode != "heat" or snapshot.pdc_mode != "heat" or snapshot.window != STATE_OFF:
+            return None
+        if snapshot.power is None or snapshot.power >= COMFORT_POWER_LIMIT_W:
+            return None
+        split = lookup(states, cfg.split_entity_id).attributes
+        return ComfortView(
+            preset_mode=split.get("preset_mode"),
+            swing_mode=split.get("swing_mode"),
+            fan_mode=split.get("fan_mode"),
+            temperature=snapshot.temperature,
+            target=as_number(snapshot.target),
+            display=lookup(states, cfg.comfort_display_entity_id).state,
+            beep=lookup(states, cfg.comfort_beep_entity_id).state,
+        )
+
+    def _maybe_comfort(self, room: _Room, now: float) -> None:
+        """Start a sequence when the profile applies and something differs. One at a time per room."""
+        if not room.cfg.comfort_profile or (room.comfort_task is not None and not room.comfort_task.done()):
+            return
+        token = room.tx.token
+        view = self._comfort_view(room, token)
+        if view is None or room.classify_pending:
+            return
+        room.comfort.adopt_session(token)
+        entities = ComfortEntities(room.cfg.split_entity_id, room.cfg.comfort_display_entity_id, room.cfg.comfort_beep_entity_id)
+        if not has_work(view, room.comfort, entities, now):
+            return
+        room.comfort_task = self._ports.spawn(self._run_comfort(room, entities, token, self._epoch), f"pdc_comfort_{room.cfg.room_key}")
+
+    async def _run_comfort(self, room: _Room, entities: ComfortEntities, token: int, epoch: int) -> None:
+        try:
+            await run_comfort(_ComfortHost(self, room, token, epoch), room.comfort, entities)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - a comfort failure never affects the heating session
+            _LOGGER.exception("PDC runtime: comfort sequence failed for %s", room.cfg.room_key)
+            room.comfort.last_error = f"sequence_error:{type(err).__name__}"
+
+    def _cancel_comfort(self, room: _Room) -> None:
+        """Interrupt a waiting sequence. A command already in flight is not cancelled: the next check ends the sequence."""
+        task = room.comfort_task
+        if task is not None and not task.done() and not room.comfort.sending:
+            task.cancel()
+            room.comfort_task = None
+
+    def _comfort_attributes(self, room: _Room) -> dict[str, Any] | None:
+        if not room.cfg.comfort_profile:
+            return None
+        return {
+            "configured": True,
+            "running": room.comfort_task is not None and not room.comfort_task.done(),
+            "band": room.comfort.band,
+            "blocked_by": list(self._comfort_blockers(room)),
+            "last_error": room.comfort.last_error,
+        }
+
     # ------------------------------------------------------- general suspension
 
     async def async_suspend(self, reason: str = "manual", *, hold_radiator_inhibition: bool = True) -> PdcSuspendResult:
@@ -1490,6 +1667,7 @@ class PdcRuntime:
         for room in self._rooms.values():
             room.override = OverrideState()
             room.resume_pending = False
+            self._cancel_comfort(room)
             room.suspend_state = SUSPENSION_SHUTTING_DOWN
             room.suspend_attempts = 0
             room.emergency_last = None
@@ -1571,6 +1749,8 @@ class PdcRuntime:
             wake.append(room.override.until)
         if not room.recovered:
             wake.append(now + RECOVERY_RECHECK_S)
+        if room.power_high_since is not None:
+            wake.append(room.power_high_since + room.cfg.policy.stop_power_hold_s)
         times = [w for w in wake if w is not None and w > now]
         self._schedule_wake(room, min(times) if times else None, now)
         in_flight = room.tx.phase not in (PHASE_IDLE, PHASE_RUNNING)
@@ -1581,6 +1761,7 @@ class PdcRuntime:
         else:
             state = decision.reason if decision is not None else STATE_STARTING
         # a decision taken before the transaction began says nothing about a hand-over in flight
+        self._maybe_comfort(room, now)
         self._publish(room, state, None if in_flight else decision, owner=OWNER_CONTROLLER, now=now)
 
     def _publish(self, room: _Room, state: str, decision: PdcDecision | None, *, owner: str | None, now: float) -> None:
@@ -1609,6 +1790,8 @@ class PdcRuntime:
             split_action=room.split_action,
             release_held=room.release_held,
             reason=self._reason_of(room),
+            automatic=self._automatic_attributes(room),
+            comfort=self._comfort_attributes(room),
         )
         phase = room.tx.phase
         if self._config.mode == MODE_CONTROL and (phase in START_PHASES or phase in RETURN_WAIT_PHASES):
@@ -1629,6 +1812,7 @@ class PdcRuntime:
         attributes = empty_pdc_diagnostics(
             room.cfg.room_key, self._config.mode, owner=owner if state == STATE_ERROR else None, evaluated_at=now, last_error=error, generation=room.generation
         )
+        attributes["automatic"] = self._automatic_attributes(room)
         room.last_state, room.last_attributes = state, attributes
         self._ports.publish(room.cfg.room_key, state, attributes)
 
@@ -1637,6 +1821,49 @@ class PdcRuntime:
             room.cfg.room_key, self._config.mode, owner=None, evaluated_at=now, last_error="external_owner_active:" + ",".join(room.blocked_by), generation=room.generation
         )
         attributes["blocked_by"] = list(room.blocked_by)
+        attributes["automatic"] = self._automatic_attributes(room)
         attributes["transaction"] = {"id": room.tx.token or None, "phase": room.tx.phase, "started_at": room.tx.started_at, "deadline": room.tx.deadline}
         room.last_state, room.last_attributes = STATE_BLOCKED, attributes
         self._ports.publish(room.cfg.room_key, STATE_BLOCKED, attributes)
+
+
+class _ComfortHost:
+    """:class:`heating_pdc_comfort.ComfortHost` bound to one room and one session."""
+
+    def __init__(self, runtime: PdcRuntime, room: _Room, token: int, epoch: int) -> None:
+        self._runtime = runtime
+        self._room = room
+        self._token = token
+        self._epoch = epoch
+
+    def now(self) -> float:
+        return self._runtime._ports.now()  # pylint: disable=protected-access
+
+    def view(self) -> ComfortView | None:
+        if self._epoch != self._runtime._epoch:  # pylint: disable=protected-access
+            return None
+        return self._runtime._comfort_view(self._room, self._token)  # pylint: disable=protected-access
+
+    def classifying(self) -> bool:
+        return self._room.classify_pending > 0
+
+    async def sleep(self, seconds: float) -> None:
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def _wake() -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        cancel = self._runtime._ports.call_later(seconds, _wake)  # pylint: disable=protected-access
+        try:
+            await waiter
+        finally:
+            cancel()
+
+    async def send(self, domain: str, service: str, data: dict[str, Any]) -> None:
+        runtime = self._runtime
+        if domain == "climate":
+            # registered here, before the call: the profile is never read back as a manual command of the user
+            self._room.register = register_command(self._room.register, service, data, self.now())
+            runtime._save_needed = True  # pylint: disable=protected-access
+        await runtime._ports.call_service(domain, service, data)  # pylint: disable=protected-access

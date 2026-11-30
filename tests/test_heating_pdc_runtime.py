@@ -409,7 +409,7 @@ def test_a_normal_stop_returns_the_radiator_only_after_the_split_and_the_pdc_are
     async def scenario() -> None:
         plant, rt = make()
         await run_until_running(plant)
-        plant.set("sensor.temp_carlo", "19.6")  # target + 0.5: early stop
+        plant.set("sensor.temp_carlo", "20.1")  # above the safety ceiling: stops during the minimum run
         await plant.settle()
         await plant.advance(5.0)
         tx = rt.transaction("carlo")
@@ -515,7 +515,7 @@ def test_the_release_is_dropped_if_the_pdc_comes_back_while_the_state_is_being_s
             plant.set(CARLO_SPLIT, "heat")
 
         plant.save_hook = pdc_back
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         await plant.advance(3.0)
         assert not any(e[0] == "unset" for e in plant.log) and plant.inhibited() is True
@@ -528,7 +528,7 @@ def test_every_phase_is_in_the_store_before_the_command_it_leads_to():
     async def scenario() -> None:
         plant, rt = make()
         await run_until_running(plant)
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         await plant.advance(5.0)
 
@@ -620,7 +620,7 @@ def test_the_radiator_is_never_released_while_the_split_does_not_confirm_off():
         await run_until_running(plant)
         plant.split_obeys = False  # the split ignores the direct OFF
         plant.split_follows = False  # and the PDC VTherm does not drive it either
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         await plant.advance(200.0)
         tx = rt.transaction("carlo")
@@ -671,7 +671,7 @@ def test_a_failed_release_keeps_the_ownership_and_is_retried():
         plant, rt = make()
         await run_until_running(plant)
         plant.fail_unset = 2
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         await plant.advance(5.0)
         assert rt.transaction("carlo").phase == tr.PHASE_RELEASING and rt.transaction("carlo").inhibition_owned and rt.reservation.holder == "carlo"
@@ -687,7 +687,7 @@ def test_the_release_is_re_validated_against_a_fresh_read():
     async def scenario() -> None:
         plant, rt = make()
         await run_until_running(plant)
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         # ... but the release call failed: the machine waits in ``releasing`` and the split is started again meanwhile
         plant.fail_unset = 1
@@ -1243,7 +1243,7 @@ def test_the_user_can_resume_the_automatic_mode_and_the_override_ends_only_when_
     run(scenario())
 
 
-def test_power_protection_under_override_stops_the_split_at_once_and_keeps_the_override():
+def test_power_protection_under_override_stops_the_split_after_the_hold_and_keeps_the_override():
     async def scenario() -> None:
         plant, rt = make()
         await plant.start()
@@ -1254,7 +1254,9 @@ def test_power_protection_under_override_stops_the_split_at_once_and_keeps_the_o
         plant.split_follows = False
         plant.set("sensor.power", "2800")
         await plant.settle()
-        await plant.advance(5.0)
+        await plant.advance(30.0)
+        assert plant.states[CARLO_SPLIT]["state"] == "heat", "a short peak is tolerated"
+        await plant.advance(35.0)
         assert plant.states[CARLO_SPLIT]["state"] == "off", "protections switch the split off without waiting for the PDC VTherm"
         calls = plant.kinds()
         assert calls.index((CARLO_PDC, "set_hvac_mode", "off")) < calls.index((CARLO_SPLIT, "set_hvac_mode", "off"))
@@ -1465,7 +1467,7 @@ def test_a_failed_persistence_never_blocks_a_stop():
         plant, rt = make()
         await run_until_running(plant)
         plant.save_fail = True
-        plant.set("sensor.temp_carlo", "19.6")
+        plant.set("sensor.temp_carlo", "20.1")
         await plant.settle()
         await plant.advance(10.0)
         assert plant.states[CARLO_SPLIT]["state"] == "off" and plant.inhibited() is False and rt.transaction("carlo").phase == tr.PHASE_IDLE
@@ -1591,5 +1593,28 @@ def test_active_transaction_store_cannot_be_used_for_a_different_radiator():
         changed = rt_mod.PdcRuntime(replace(config, rooms=(room,)), _PortsView(plant), stored=stored, allow_control=True)
         assert changed.load_errors == ("active_room_binding_changed:carlo",)
         assert changed.transaction("carlo").phase == tr.PHASE_IDLE
+
+    run(scenario())
+
+
+def test_a_short_power_peak_does_not_stop_the_split_but_a_lasting_one_does():
+    async def scenario() -> None:
+        plant, rt = make()
+        await run_until_running(plant)
+        power = rt._config.power_entity_id  # pylint: disable=protected-access
+        plant.set(power, "2750")
+        await plant.settle()
+        await plant.advance(30.0)
+        assert rt.transaction("carlo").phase == tr.PHASE_RUNNING
+        plant.set(power, "900")
+        await plant.settle()
+        await plant.advance(60.0)
+        assert rt.transaction("carlo").phase == tr.PHASE_RUNNING
+        plant.set(power, "2750")
+        await plant.settle()
+        await plant.advance(59.0)
+        assert rt.transaction("carlo").phase == tr.PHASE_RUNNING
+        await plant.advance(5.0)
+        assert rt.transaction("carlo").phase != tr.PHASE_RUNNING
 
     run(scenario())

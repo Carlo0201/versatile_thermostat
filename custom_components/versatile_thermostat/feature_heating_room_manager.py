@@ -167,6 +167,14 @@ class HeatingRoomManager:
             and (max_age_s is None or state.started_at is not None and 0 <= now - state.started_at < max_age_s)
         )
 
+    def manual_started_at(self) -> dict[str, float]:
+        """Confirmed manual overrides in progress: ``room_key -> start instant``."""
+        return {
+            key: state.started_at
+            for key in self.manual_rooms()
+            if (state := self.override.state(key)).started_at is not None
+        }
+
     @property
     def has_override(self) -> bool:
         return self.override is not None and (

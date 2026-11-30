@@ -66,7 +66,7 @@ def cycle_off(age: float = 3000.0, target: float | None = 19.0, now: float = NOW
     return p.PdcCycle(mode="off", on=now - 4000.0, off=now - age, target=target)
 
 
-def cycle_heat(on_age: float = 700.0, target: float | None = 19.0, now: float = NOW) -> object:
+def cycle_heat(on_age: float = 1300.0, target: float | None = 19.0, now: float = NOW) -> object:
     return p.PdcCycle(mode="heat", on=now - on_age, off=now - 5000.0, target=target)
 
 
@@ -107,7 +107,7 @@ def snap(now: float = NOW, **changes: object) -> object:
 
 
 def running(now: float = NOW, **changes: object) -> object:
-    """Nominal snapshot of a PDC running for 700 s (HEAT confirmed, nothing to stop)."""
+    """Nominal snapshot of a PDC running for 1300 s (HEAT confirmed, nothing to stop)."""
     values = dict(managed="on", split_mode="heat", pdc_mode="heat", cycle=cycle_heat(now=now))
     values.update(changes)
     return snap(now, **values)
@@ -223,17 +223,17 @@ def test_gap_bit_exactly_at_the_tolerated_limit_starts():
 @pytest.mark.parametrize(
     ("temperature", "on_age", "stops", "reason"),
     [
-        (19.1999989, 700.0, False, None),
-        (19.2, 599.0, False, None),
-        (19.2, 600.0, True, p.STOP_TARGET_REACHED),
-        (19.2, 5000.0, True, p.STOP_TARGET_REACHED),
-        (19.4999989, 100.0, False, None),
-        (19.5, 100.0, True, p.STOP_TEMPERATURE_LIMIT),
-        (19.5, 599.0, True, p.STOP_TEMPERATURE_LIMIT),
-        (19.0, 600.0, False, None),
+        (19.2999989, 1300.0, False, None),
+        (19.3, 1199.0, False, None),
+        (19.3, 1200.0, True, p.STOP_TARGET_REACHED),
+        (19.3, 5000.0, True, p.STOP_TARGET_REACHED),
+        (19.9999989, 100.0, False, None),
+        (20.0, 100.0, True, p.STOP_TEMPERATURE_LIMIT),
+        (20.0, 1199.0, True, p.STOP_TEMPERATURE_LIMIT),
+        (19.0, 1200.0, False, None),
     ],
 )
-def test_ordinary_stop_at_plus_0_2_after_600_s_and_early_stop_at_plus_0_5(config, temperature, on_age, stops, reason):
+def test_ordinary_stop_at_plus_0_3_after_1200_s_and_safety_ceiling_before(config, temperature, on_age, stops, reason):
     snapshot = running(temperature=temperature, cycle=cycle_heat(on_age, 19.0))
     decision = decide(snapshot, config, p.EMPTY_CONTEXT)
     assert (decision.action == "stop") is stops
@@ -241,11 +241,16 @@ def test_ordinary_stop_at_plus_0_2_after_600_s_and_early_stop_at_plus_0_5(config
 
 
 @ROOMS
-def test_minimum_on_599_and_600_seconds(config):
-    assert not p.minimum_on_done(running(cycle=cycle_heat(599.0)), NOW, config)
-    assert p.minimum_on_done(running(cycle=cycle_heat(600.0)), NOW, config)
+def test_minimum_on_1199_and_1200_seconds(config):
+    assert not p.minimum_on_done(running(cycle=cycle_heat(1199.0)), NOW, config)
+    assert p.minimum_on_done(running(cycle=cycle_heat(1200.0)), NOW, config)
+
     assert not p.minimum_on_done(running(cycle=p.PdcCycle(mode="off", on=NOW - 5000.0)), NOW, config)
     assert not p.minimum_on_done(running(cycle=p.PdcCycle(mode="heat", on=None)), NOW, config)
+
+
+def test_safety_ceiling_is_19_but_never_closer_than_1_to_the_target():
+    assert p.safety_ceiling(15.5) == 19.0 and p.safety_ceiling(18.0) == 19.0 and p.safety_ceiling(20.0) == 21.0
 
 
 @ROOMS
@@ -297,14 +302,14 @@ def test_program_horizon_is_rechecked_by_the_sequence_predicates(config):
 
 
 @ROOMS
-@pytest.mark.parametrize(("off_age", "action"), [(599.0, "none"), (599.75, "none"), (600.0, "start"), (601.0, "start")])
-def test_new_cycle_requires_600_s_since_confirmed_off(config, off_age, action):
+@pytest.mark.parametrize(("off_age", "action"), [(1199.0, "none"), (1199.75, "none"), (1200.0, "start"), (1201.0, "start")])
+def test_new_cycle_requires_1200_s_since_confirmed_off(config, off_age, action):
     decision = decide(snap(cycle=cycle_off(off_age)), config)
     assert decision.action == action
     if action == "none":
         assert p.CODE_COOLDOWN in decision.diagnostic_codes
         assert cond(decision, "cooldown").status == p.CONDITION_WAIT
-        assert cond(decision, "cooldown").deadline == NOW - off_age + 600.0
+        assert cond(decision, "cooldown").deadline == NOW - off_age + 1200.0
 
 
 @ROOMS
@@ -328,7 +333,7 @@ def test_missing_future_negative_or_inconsistent_cycle_never_counts_as_a_confirm
 
 @ROOMS
 def test_cooldown_predicate_checks_mode_and_sign_directly(config):
-    assert p.cooldown_ok(snap(cycle=cycle_off(600.0)), NOW, config)
+    assert p.cooldown_ok(snap(cycle=cycle_off(1200.0)), NOW, config)
     assert not p.cooldown_ok(snap(cycle=p.PdcCycle(mode="heat", off=NOW - 3000.0)), NOW, config)
     assert not p.cooldown_ok(snap(cycle=p.PdcCycle(mode="off", off=-1.0)), NOW, config)
 
@@ -639,11 +644,11 @@ def test_temperature_age_limit_is_3600_s_inclusive_and_future_passes_the_start(c
 
 @ROOMS
 def test_future_temperature_sample_never_triggers_a_thermal_stop(config):
-    """Baseline quirk: the thermal stop needs ``0 <= age``; a future sample above target+0.5 keeps running."""
-    hot_future = running(temperature=19.6, temperature_reported_at=NOW + 30.0)
+    """Baseline quirk: the thermal stop needs ``0 <= age``; a future sample above the safety ceiling keeps running."""
+    hot_future = running(temperature=20.1, temperature_reported_at=NOW + 30.0)
     assert not p.thermal_stop(hot_future, NOW, config)
     assert decide(hot_future, config, p.EMPTY_CONTEXT).action != "stop"
-    hot_now = running(temperature=19.6, temperature_reported_at=NOW - 30.0)
+    hot_now = running(temperature=20.1, temperature_reported_at=NOW - 30.0)
     assert p.thermal_stop(hot_now, NOW, config)
 
 
@@ -824,7 +829,7 @@ def test_decision_exposes_state_string_deadline_and_conditions(config):
     run = decide(running(), config, p.EMPTY_CONTEXT)
     assert cond(run, "thermal_gap").status == p.CONDITION_NA and cond(run, "min_on").status == p.CONDITION_PASS
     young = decide(running(cycle=cycle_heat(300.0)), config, p.EMPTY_CONTEXT)
-    assert cond(young, "min_on").status == p.CONDITION_WAIT and cond(young, "min_on").deadline == NOW - 300.0 + 600.0
+    assert cond(young, "min_on").status == p.CONDITION_WAIT and cond(young, "min_on").deadline == NOW - 300.0 + 1200.0
 
 
 @ROOMS

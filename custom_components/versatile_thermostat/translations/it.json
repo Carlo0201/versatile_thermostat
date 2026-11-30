@@ -474,12 +474,16 @@
                 "data": {
                     "pdc_mode": "Modalità PDC",
                     "power_entity_id": "Sensore potenza di casa",
-                    "central_mode_entity_id": "Modo centrale (select)"
+                    "central_mode_entity_id": "Modo centrale (select)",
+                    "outdoor_entity_id": "Temperatura esterna (sensore o meteo)",
+                    "outdoor_min_c": "Minima esterna per avviare la PDC"
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nulla viene osservato. observe: valuta e pubblica, non comanda mai. Indipendente dalla modalità caldaia.",
                     "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto a 2700 W)",
-                    "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)"
+                    "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)",
+                    "outdoor_entity_id": "Facoltativo, insieme alla minima. Sotto la minima, o senza un dato più recente di 3 ore, la pompa di calore non parte e scalda il radiatore.",
+                    "outdoor_min_c": "Facoltativo, insieme all'entità. Vale solo per l'avvio: una pompa di calore già accesa non viene fermata."
                 }
             },
             "heating_pdc_rooms": {
@@ -495,7 +499,7 @@
                 "title": "Aggiungi una stanza con pompa di calore",
                 "description": "Radiatore, split e termostato PDC della stanza, più gli helper delle automazioni attuali (solo letti in observe). Stanze configurate: {rooms}",
                 "data": {
-                    "automatic_enabled": "Se non è collegato un helper, abilita l'automatico PDC nativo",
+                    "automatic_enabled": "Abilita l'automatico PDC nativo se non c'è un helper né un valore salvato",
                     "room_key": "Chiave stanza",
                     "radiator_entity_id": "Termostato del radiatore (Versatile Thermostat)",
                     "radiator_valve_entity_id": "Valvola del radiatore (climate fisico)",
@@ -512,7 +516,11 @@
                     "schedule_switch_entity_ids": "Interruttori dei programmi",
                     "external_owner_entity_ids": "Altri proprietari dell'impianto (automazioni/script)",
                     "setpoint_min_c": "Setpoint minimo dello split (C)",
-                    "manual_preset_bypass": "Accetta la regolazione manuale Oikos"
+                    "manual_preset_bypass": "Accetta la regolazione manuale Oikos",
+                    "comfort_profile": "Profilo comfort dello split",
+                    "comfort_display_entity_id": "Illuminazione del display",
+                    "comfort_beep_entity_id": "Effetto sonoro",
+                    "comfort_owner_entity_ids": "Automazioni comfort precedenti"
                 },
                 "data_description": {
                     "room_key": "Identificatore stabile: lettere minuscole, cifre e underscore",
@@ -523,7 +531,9 @@
                     "schedule_switch_entity_ids": "Solo per le stanze che accettano la regolazione manuale Oikos",
                     "external_owner_entity_ids": "Dichiarati per il controllo: finché uno non è esattamente off, la stanza resta bloccata e non viene inviato nulla. Una lista vuota è ammessa solo se dichiarata.",
                     "setpoint_min_c": "16 per Camera Carlo, 18 per Camera Diego Luisa",
-                    "manual_preset_bypass": "Camera Carlo: durante la regolazione manuale è accettato anche un preset diverso da none/eco/comfort/boost"
+                    "manual_preset_bypass": "Camera Carlo: durante la regolazione manuale è accettato anche un preset diverso da none/eco/comfort/boost",
+                    "comfort_profile": "Quiet, ventola e alette per fascia oraria (Europe/Rome), display e beep spenti, solo durante una sessione automatica",
+                    "comfort_owner_entity_ids": "Finché una non è esattamente off, l'integrazione non invia comandi comfort"
                 }
             },
             "heating_pdc_remove_room": {
@@ -1062,12 +1072,16 @@
                 "data": {
                     "pdc_mode": "Modalità PDC",
                     "power_entity_id": "Sensore potenza di casa",
-                    "central_mode_entity_id": "Modo centrale (select)"
+                    "central_mode_entity_id": "Modo centrale (select)",
+                    "outdoor_entity_id": "Temperatura esterna (sensore o meteo)",
+                    "outdoor_min_c": "Minima esterna per avviare la PDC"
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nulla viene osservato. observe: valuta e pubblica, non comanda mai. Indipendente dalla modalità caldaia.",
                     "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto a 2700 W)",
-                    "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)"
+                    "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)",
+                    "outdoor_entity_id": "Facoltativo, insieme alla minima. Sotto la minima, o senza un dato più recente di 3 ore, la pompa di calore non parte e scalda il radiatore.",
+                    "outdoor_min_c": "Facoltativo, insieme all'entità. Vale solo per l'avvio: una pompa di calore già accesa non viene fermata."
                 }
             },
             "heating_pdc_rooms": {
@@ -1083,7 +1097,7 @@
                 "title": "Aggiungi una stanza con pompa di calore",
                 "description": "Radiatore, split e termostato PDC della stanza, più gli helper delle automazioni attuali (solo letti in observe). Stanze configurate: {rooms}",
                 "data": {
-                    "automatic_enabled": "Se non è collegato un helper, abilita l'automatico PDC nativo",
+                    "automatic_enabled": "Abilita l'automatico PDC nativo se non c'è un helper né un valore salvato",
                     "room_key": "Chiave stanza",
                     "radiator_entity_id": "Termostato del radiatore (Versatile Thermostat)",
                     "radiator_valve_entity_id": "Valvola del radiatore (climate fisico)",
@@ -1100,7 +1114,11 @@
                     "schedule_switch_entity_ids": "Interruttori dei programmi",
                     "external_owner_entity_ids": "Altri proprietari dell'impianto (automazioni/script)",
                     "setpoint_min_c": "Setpoint minimo dello split (C)",
-                    "manual_preset_bypass": "Accetta la regolazione manuale Oikos"
+                    "manual_preset_bypass": "Accetta la regolazione manuale Oikos",
+                    "comfort_profile": "Profilo comfort dello split",
+                    "comfort_display_entity_id": "Illuminazione del display",
+                    "comfort_beep_entity_id": "Effetto sonoro",
+                    "comfort_owner_entity_ids": "Automazioni comfort precedenti"
                 },
                 "data_description": {
                     "room_key": "Identificatore stabile: lettere minuscole, cifre e underscore",
@@ -1111,7 +1129,9 @@
                     "schedule_switch_entity_ids": "Solo per le stanze che accettano la regolazione manuale Oikos",
                     "external_owner_entity_ids": "Dichiarati per il controllo: finché uno non è esattamente off, la stanza resta bloccata e non viene inviato nulla. Una lista vuota è ammessa solo se dichiarata.",
                     "setpoint_min_c": "16 per Camera Carlo, 18 per Camera Diego Luisa",
-                    "manual_preset_bypass": "Camera Carlo: durante la regolazione manuale è accettato anche un preset diverso da none/eco/comfort/boost"
+                    "manual_preset_bypass": "Camera Carlo: durante la regolazione manuale è accettato anche un preset diverso da none/eco/comfort/boost",
+                    "comfort_profile": "Quiet, ventola e alette per fascia oraria (Europe/Rome), display e beep spenti, solo durante una sessione automatica",
+                    "comfort_owner_entity_ids": "Finché una non è esattamente off, l'integrazione non invia comandi comfort"
                 }
             },
             "heating_pdc_remove_room": {

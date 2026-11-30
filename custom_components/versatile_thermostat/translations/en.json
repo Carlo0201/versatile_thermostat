@@ -486,12 +486,16 @@
                 "data": {
                     "pdc_mode": "PDC mode",
                     "power_entity_id": "House power sensor",
-                    "central_mode_entity_id": "Central mode (select)"
+                    "central_mode_entity_id": "Central mode (select)",
+                    "outdoor_entity_id": "Outdoor temperature (sensor or weather)",
+                    "outdoor_min_c": "Minimum outdoor temperature to start"
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nothing is observed. observe: evaluates and publishes, never commands. Independent of the boiler mode.",
                     "power_entity_id": "Power of the house in W (the start limit and the 2700 W stop use it)",
-                    "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)"
+                    "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)",
+                    "outdoor_entity_id": "Optional, together with the minimum. Below it, or without a reading newer than 3 hours, the heat pump does not start and the radiator heats.",
+                    "outdoor_min_c": "Optional, together with the entity. Applies to the start only: a running heat pump is not stopped."
                 }
             },
             "heating_pdc_rooms": {
@@ -507,7 +511,7 @@
                 "title": "Add a heat pump room",
                 "description": "Radiator, split and PDC thermostat of the room, plus the helpers of the current automations (read only in observe). Configured rooms: {rooms}",
                 "data": {
-                    "automatic_enabled": "Enable native PDC automatic mode when no helper is bound",
+                    "automatic_enabled": "Enable the native automatic heat pump when no helper is linked and nothing was stored",
                     "room_key": "Room key",
                     "radiator_entity_id": "Radiator thermostat (Versatile Thermostat)",
                     "radiator_valve_entity_id": "Radiator valve (physical climate)",
@@ -524,7 +528,11 @@
                     "schedule_switch_entity_ids": "Program switches",
                     "external_owner_entity_ids": "Other owners of the plant (automations/scripts)",
                     "setpoint_min_c": "Minimum split setpoint (C)",
-                    "manual_preset_bypass": "Accept the manual Oikos regulation"
+                    "manual_preset_bypass": "Accept the manual Oikos regulation",
+                    "comfort_profile": "Comfort profile of the split",
+                    "comfort_display_entity_id": "Split display light",
+                    "comfort_beep_entity_id": "Split beep",
+                    "comfort_owner_entity_ids": "Previous comfort automations"
                 },
                 "data_description": {
                     "room_key": "Stable identifier: lowercase letters, digits and underscore",
@@ -535,7 +543,9 @@
                     "schedule_switch_entity_ids": "Only for the rooms that accept the manual Oikos regulation",
                     "external_owner_entity_ids": "Declared for the control: while one of them is not exactly off, the room stays blocked and nothing is sent. An empty list is allowed only if declared.",
                     "setpoint_min_c": "16 for Camera Carlo, 18 for Camera Diego Luisa",
-                    "manual_preset_bypass": "Camera Carlo: a preset outside none/eco/comfort/boost is accepted during the manual regulation"
+                    "manual_preset_bypass": "Camera Carlo: a preset outside none/eco/comfort/boost is accepted during the manual regulation",
+                    "comfort_profile": "Quiet, fan and louvres by time band (Europe/Rome), display and beep off, only during an automatic session",
+                    "comfort_owner_entity_ids": "While one of them is not exactly off, the integration sends no comfort command"
                 }
             },
             "heating_pdc_remove_room": {
@@ -1086,12 +1096,16 @@
                 "data": {
                     "pdc_mode": "PDC mode",
                     "power_entity_id": "House power sensor",
-                    "central_mode_entity_id": "Central mode (select)"
+                    "central_mode_entity_id": "Central mode (select)",
+                    "outdoor_entity_id": "Outdoor temperature (sensor or weather)",
+                    "outdoor_min_c": "Minimum outdoor temperature to start"
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nothing is observed. observe: evaluates and publishes, never commands. Independent of the boiler mode.",
                     "power_entity_id": "Power of the house in W (the start limit and the 2700 W stop use it)",
-                    "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)"
+                    "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)",
+                    "outdoor_entity_id": "Optional, together with the minimum. Below it, or without a reading newer than 3 hours, the heat pump does not start and the radiator heats.",
+                    "outdoor_min_c": "Optional, together with the entity. Applies to the start only: a running heat pump is not stopped."
                 }
             },
             "heating_pdc_rooms": {
@@ -1107,7 +1121,7 @@
                 "title": "Add a heat pump room",
                 "description": "Radiator, split and PDC thermostat of the room, plus the helpers of the current automations (read only in observe). Configured rooms: {rooms}",
                 "data": {
-                    "automatic_enabled": "Enable native PDC automatic mode when no helper is bound",
+                    "automatic_enabled": "Enable the native automatic heat pump when no helper is linked and nothing was stored",
                     "room_key": "Room key",
                     "radiator_entity_id": "Radiator thermostat (Versatile Thermostat)",
                     "radiator_valve_entity_id": "Radiator valve (physical climate)",
@@ -1124,7 +1138,11 @@
                     "schedule_switch_entity_ids": "Program switches",
                     "external_owner_entity_ids": "Other owners of the plant (automations/scripts)",
                     "setpoint_min_c": "Minimum split setpoint (C)",
-                    "manual_preset_bypass": "Accept the manual Oikos regulation"
+                    "manual_preset_bypass": "Accept the manual Oikos regulation",
+                    "comfort_profile": "Comfort profile of the split",
+                    "comfort_display_entity_id": "Split display light",
+                    "comfort_beep_entity_id": "Split beep",
+                    "comfort_owner_entity_ids": "Previous comfort automations"
                 },
                 "data_description": {
                     "room_key": "Stable identifier: lowercase letters, digits and underscore",
@@ -1135,7 +1153,9 @@
                     "schedule_switch_entity_ids": "Only for the rooms that accept the manual Oikos regulation",
                     "external_owner_entity_ids": "Declared for the control: while one of them is not exactly off, the room stays blocked and nothing is sent. An empty list is allowed only if declared.",
                     "setpoint_min_c": "16 for Camera Carlo, 18 for Camera Diego Luisa",
-                    "manual_preset_bypass": "Camera Carlo: a preset outside none/eco/comfort/boost is accepted during the manual regulation"
+                    "manual_preset_bypass": "Camera Carlo: a preset outside none/eco/comfort/boost is accepted during the manual regulation",
+                    "comfort_profile": "Quiet, fan and louvres by time band (Europe/Rome), display and beep off, only during an automatic session",
+                    "comfort_owner_entity_ids": "While one of them is not exactly off, the integration sends no comfort command"
                 }
             },
             "heating_pdc_remove_room": {

@@ -763,6 +763,14 @@ def _explain(
     elif reading.heating and not eligible and reading.participates is False:
         state = "radiator_heating"
         reason = "radiator_reported"
+    elif requested and reading.participates is not False and EXCLUSION_NO_ACTIVE_VALVE in _room_codes(collection, room)[1]:
+        # The boiler does not count a room whose valves are all closed: it is not waiting for the boiler.
+        state = "heat_waiting"
+        reason = "valve_closed"
+    elif requested and boiler is False and pump is not None and pump.available and "ready" in pump.reasons and EXCLUSION_PDC_SESSION_ACTIVE in _room_codes(collection, room)[1]:
+        # The boiler waits for the heat pump to decide: the pump reason below explains the wait.
+        state = "heat_waiting"
+        reason = "room_demand"
     elif (
         requested
         and eligible
@@ -808,7 +816,7 @@ def _explain(
         if pump_reason:
             if state == "radiator_heating":
                 detail.append(reason)
-            if state in ("radiator_heating", "boiler_waiting"):
+            if state in ("radiator_heating", "boiler_waiting") or reason == "valve_closed":
                 detail.append(pump_reason)
             else:
                 reason = pump_reason

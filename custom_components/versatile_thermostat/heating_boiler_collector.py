@@ -726,6 +726,7 @@ def collect_boiler_inputs(
     temperature_unit: str | None = SUPPORTED_TEMPERATURE_UNIT,
     local_tz: tzinfo = timezone.utc,
     manual_room_keys: frozenset[str] = frozenset(),
+    pdc_hold_room_keys: frozenset[str] = frozenset(),
 ) -> BoilerCollection:
     """Collect one snapshot at ``now`` (absolute Unix seconds).
 
@@ -785,6 +786,8 @@ def collect_boiler_inputs(
             if not closed and window_code is not None:
                 codes.append(window_code)
         codes.extend(_pdc_codes(states, room))
+        if room.room_key in pdc_hold_room_keys:
+            codes.append(EXCLUSION_PDC_SESSION_ACTIVE)  # the heat pump is deciding for this room
         if available:
             inhibition = _protection_section(specific, "inhibition")
             if inhibition is None or not inhibition.get("inhibited", False) == False:  # noqa: E712
@@ -1129,4 +1132,6 @@ def publication_signature(state: str, attributes: Mapping[str, Any]) -> tuple[An
         rooms,
         excluded,
         conditions,
+        (attributes.get("relay_guard") or {}).get("status"),
+        attributes.get("master_action"),
     )

@@ -88,7 +88,15 @@ def attrs(ctx):
 
 
 def calls(ctx):
-    return [(c["data"]["entity_id"], c["data"]["hvac_mode"]) for c in ctx.hass.services.calls]
+    return [(c["data"]["entity_id"], c["data"]["hvac_mode"]) for c in ctx.hass.services.calls if "hvac_mode" in c["data"]]
+
+
+def notifications(ctx):
+    return [c["data"]["message"] for c in ctx.hass.services.calls if "message" in c["data"]]
+
+
+RELAY_ON = {**MODES, "hvac_action": "heating"}
+RELAY_OFF = {**MODES, "hvac_action": "idle"}
 
 
 def logbook(ctx):
@@ -621,6 +629,108 @@ async def s26_master_lost_after_persistence_is_never_commanded():
     await h.run_loop(16)
     assert ctx.hass.states.get(MASTER).state == "unavailable"
     assert calls(ctx) == []
+    await ctx.mgr.async_stop()
+
+
+@scenario
+async def s27_a_heat_never_confirmed_is_followed_by_an_off():
+    """26/11, 20:55-22:20: the relay closes, the master keeps reading off, the demand ends."""
+    ctx = await make(heat_world(**{MASTER: {"state": "off", "attributes": RELAY_OFF}}))
+    await ctx.world.advance(30)
+    assert calls(ctx) == [(MASTER, "heat")], calls(ctx)
+    ctx.hass.states.async_set(MASTER, "off", RELAY_ON)
+    await ctx.world.advance(30)
+    assert calls(ctx) == [(MASTER, "heat")], "the demand is still there: the relay heating is wanted"
+    ctx.hass.states.async_set(tcol.MANUAL, "off", {})
+    ctx.hass.states.async_set(COUNT, "0", {"active_device_ids": []})
+    await ctx.world.advance(15)
+    assert calls(ctx)[1:] == [(MASTER, "off")], calls(ctx)
+    assert attrs(ctx)["relay_guard"]["status"] == "forcing_off" and attrs(ctx)["master_action"] == "heating", attrs(ctx)["relay_guard"]
+    assert len(notifications(ctx)) == 1, notifications(ctx)
+    ctx.hass.states.async_set(MASTER, "off", RELAY_OFF)
+    await ctx.world.advance(15)
+    assert attrs(ctx)["relay_guard"]["status"] == "ok" and "fermo" in notifications(ctx)[-1], (attrs(ctx)["relay_guard"], notifications(ctx))
+    for _ in range(20):
+        await ctx.world.advance(60)
+    assert len(calls(ctx)) == 2, calls(ctx)
+    await ctx.mgr.async_stop()
+
+
+@scenario
+async def s28_a_relay_that_stays_closed_gets_off_then_pulses_and_never_gives_up():
+    ctx = await make(off_world(**{MASTER: {"state": "off", "attributes": RELAY_ON}}))
+    await ctx.world.advance(30)
+    for _ in range(11):
+        await ctx.world.advance(5)
+    assert calls(ctx) == [], "grace: a relay just switched off may still report heating"
+    for _ in range(200):
+        await ctx.world.advance(5)
+    sent = calls(ctx)
+    assert sent[:4] == [(MASTER, "off"), (MASTER, "off"), (MASTER, "heat"), (MASTER, "off")], sent
+    assert attrs(ctx)["relay_guard"]["status"] == "stuck" and any("ATTENZIONE" in m for m in notifications(ctx)), notifications(ctx)
+    for _ in range(360):
+        await ctx.world.advance(5)
+    later = calls(ctx)[len(sent):]
+    assert len(later) >= 8 and later.count((MASTER, "heat")) == later.count((MASTER, "off")), later
+    assert len(notifications(ctx)) == 2, "one notification per alarm level, not per send"
+    for _ in range(100):  # leave a pulse complete before the relay opens
+        if calls(ctx)[-1] == (MASTER, "off"):
+            break
+        await ctx.world.advance(5)
+    ctx.hass.states.async_set(MASTER, "off", RELAY_OFF)
+    await ctx.world.advance(15)
+    quiet = len(calls(ctx))
+    for _ in range(10):
+        await ctx.world.advance(60)
+    assert len(calls(ctx)) == quiet and attrs(ctx)["relay_guard"]["status"] == "ok"
+    await ctx.mgr.async_stop()
+
+
+@scenario
+async def s29_wanted_heating_and_observe_mode_are_never_touched():
+    ctx = await make(heat_world(**{MASTER: {"state": "heat", "attributes": RELAY_ON}}))
+    for _ in range(20):
+        await ctx.world.advance(30)
+    assert (MASTER, "off") not in calls(ctx) and attrs(ctx)["relay_guard"]["status"] == "ok", calls(ctx)
+    await ctx.mgr.async_stop()
+    ctx = await make(off_world(**{MASTER: {"state": "off", "attributes": RELAY_ON}}), section(mode="observe"))
+    for _ in range(20):
+        await ctx.world.advance(30)
+    assert ctx.hass.services.calls == []
+    await ctx.mgr.async_stop()
+
+
+@scenario
+async def s30_after_a_restart_an_unconfirmed_heat_is_compensated():
+    ctx = await make(heat_world(**{MASTER: {"state": "off", "attributes": MODES}}))
+    await ctx.world.advance(30)
+    assert calls(ctx) == [(MASTER, "heat")], calls(ctx)
+    await ctx.mgr.async_stop()
+    stored = dict(ctx.hass.stored)
+    ctx = await make(off_world(**{MASTER: {"state": "off", "attributes": MODES}}), stored=stored)
+    await ctx.world.advance(30)
+    await ctx.world.advance(15)
+    assert calls(ctx) == [(MASTER, "off")], calls(ctx)
+    await ctx.mgr.async_stop()
+
+
+@scenario
+async def s31_the_manager_holds_only_a_heat_pump_room_with_the_boiler_off():
+    ctx = await make(off_world(**{MASTER: {"state": "off", "attributes": MODES}}))
+    now = ctx.clock.now
+
+    class Rooms:
+        def manual_started_at(self):
+            return {"bedroom": now - 20, "living": now - 20, "study": now - 200}
+
+    deciding = ("not_ready", {"mode": "control", "owner": "controller", "evaluated_at": now - 5, "conditions": [{"id": "stability", "status": "wait"}]})
+    ctx.mgr.room_manager = Rooms()
+    ctx.mgr.pdc_state_provider = lambda key: deciding if key == "bedroom" else None
+    manual, hold = ctx.mgr._manual_and_hold(now)
+    assert (manual, hold) == (frozenset({"bedroom", "living"}), frozenset({"bedroom"})), (manual, hold)
+    ctx.hass.states.async_set(MASTER, "heat", MODES)
+    assert ctx.mgr._manual_and_hold(now)[1] == frozenset(), "a boiler already on is never switched off by the hold"
+    ctx.mgr.room_manager = None
     await ctx.mgr.async_stop()
 
 

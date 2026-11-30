@@ -32,7 +32,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Final
 
@@ -89,6 +89,9 @@ STATE_BLOCKED: Final = "blocked"
 # Configuration keys.
 KEY_MODE: Final = "mode"
 KEY_POWER: Final = "power_entity_id"
+KEY_OUTDOOR: Final = "outdoor_entity_id"
+KEY_OUTDOOR_MIN: Final = "outdoor_min_c"
+OUTDOOR_DOMAINS: Final = ("sensor", "weather")
 KEY_CENTRAL_MODE: Final = "central_mode_entity_id"
 KEY_ROOMS: Final = "rooms"
 KEY_TRANSACTION: Final = "transaction"
@@ -110,6 +113,10 @@ KEY_EXTERNAL_OWNERS: Final = "external_owner_entity_ids"
 KEY_CONTROL_CONFIRMED: Final = "control_confirmed"
 KEY_SETPOINT_MIN: Final = "setpoint_min_c"
 KEY_MANUAL_BYPASS: Final = "manual_preset_bypass"
+KEY_COMFORT: Final = "comfort_profile"
+KEY_COMFORT_DISPLAY: Final = "comfort_display_entity_id"
+KEY_COMFORT_BEEP: Final = "comfort_beep_entity_id"
+KEY_COMFORT_OWNERS: Final = "comfort_owner_entity_ids"
 
 ENTITY_ID_PATTERN: Final = re.compile(r"^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$")
 ROOM_KEY_PATTERN: Final = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -126,6 +133,7 @@ TIMER_DOMAINS: Final = ("timer",)
 TEXT_DOMAINS: Final = ("input_text",)
 SCHEDULE_DOMAINS: Final = ("sensor",)
 OWNER_DOMAINS: Final = ("automation", "script")
+SWITCH_DOMAINS: Final = ("switch",)
 
 # Configuration error codes (stable, untranslated).
 ERR_INVALID_SECTION: Final = "invalid_section"
@@ -175,6 +183,16 @@ class PdcRoomConfig:
     external_owners_declared: bool = False
     policy: PdcPolicyConfig = field(default_factory=PdcPolicyConfig)
     automatic_enabled: bool | None = None
+    comfort_profile: bool = False
+    comfort_display_entity_id: str | None = None
+    comfort_beep_entity_id: str | None = None
+    comfort_owner_entity_ids: tuple[str, ...] = ()
+
+    def comfort_entity_ids(self) -> tuple[str, ...]:
+        """Entities of the comfort profile (listened to, never required by the PDC policy)."""
+        if not self.comfort_profile:
+            return ()
+        return tuple(e for e in (self.comfort_display_entity_id, self.comfort_beep_entity_id, *self.comfort_owner_entity_ids) if e)
 
     def room_entity_ids(self) -> tuple[str, ...]:
         """Every entity the room's inputs depend on (without the shared ones)."""
@@ -205,6 +223,7 @@ class PdcConfig:
     central_mode_entity_id: str
     rooms: tuple[PdcRoomConfig, ...]
     transaction: PdcTransactionConfig = field(default_factory=PdcTransactionConfig)
+    outdoor_entity_id: str | None = None
 
     def room(self, room_key: str) -> PdcRoomConfig | None:
         """The room with this key."""
@@ -217,9 +236,12 @@ class PdcConfig:
     def configured_entity_ids(self) -> tuple[str, ...]:
         """Every entity the runtime reads (inputs, legacy helpers, interlock)."""
         ids: list[str] = [self.power_entity_id, self.central_mode_entity_id]
+        if self.outdoor_entity_id:
+            ids.append(self.outdoor_entity_id)
         for room in self.rooms:
             ids.extend(room.room_entity_ids())
             ids.extend(room.external_owner_entity_ids)
+            ids.extend(room.comfort_entity_ids())
         return tuple(dict.fromkeys(ids))
 
 
@@ -289,7 +311,8 @@ def _parse_room(item: Any, mode: str) -> PdcRoomConfig:
         window_entity_id=_entity(item.get(KEY_WINDOW), KEY_WINDOW, BINARY_DOMAINS, required=True),  # type: ignore[arg-type]
         split_entity_id=_entity(item.get(KEY_SPLIT), KEY_SPLIT, CLIMATE_DOMAINS, required=True),  # type: ignore[arg-type]
         pdc_entity_id=_entity(item.get(KEY_PDC), KEY_PDC, CLIMATE_DOMAINS, required=True),  # type: ignore[arg-type]
-        automatic_entity_id=_entity(item.get(KEY_AUTOMATIC), KEY_AUTOMATIC, BINARY_DOMAINS, required=not native_settings),  # type: ignore[arg-type]
+        # in control the preference can live in the integration (service ``pdc_set_automatic``): the helper is optional
+        automatic_entity_id=_entity(item.get(KEY_AUTOMATIC), KEY_AUTOMATIC, BINARY_DOMAINS, required=mode != MODE_CONTROL),  # type: ignore[arg-type]
         schedule_stop_entity_id=_entity(item.get(KEY_SCHEDULE_STOP), KEY_SCHEDULE_STOP, SCHEDULE_DOMAINS, required=not native_settings),  # type: ignore[arg-type]
         override_timer_entity_id=_entity(item.get(KEY_OVERRIDE_TIMER), KEY_OVERRIDE_TIMER, TIMER_DOMAINS, required=False),
         schedule_switch_entity_ids=_entity_list(item.get(KEY_SCHEDULE_SWITCHES), KEY_SCHEDULE_SWITCHES, ("switch",), 8),
@@ -300,6 +323,10 @@ def _parse_room(item: Any, mode: str) -> PdcRoomConfig:
         external_owners_declared=owners_declared,
         policy=policy,
         automatic_enabled=item["automatic_enabled"] if native_settings else None,
+        comfort_profile=_bool(item.get(KEY_COMFORT), KEY_COMFORT),
+        comfort_display_entity_id=_entity(item.get(KEY_COMFORT_DISPLAY), KEY_COMFORT_DISPLAY, SWITCH_DOMAINS, required=False),
+        comfort_beep_entity_id=_entity(item.get(KEY_COMFORT_BEEP), KEY_COMFORT_BEEP, SWITCH_DOMAINS, required=False),
+        comfort_owner_entity_ids=_entity_list(item.get(KEY_COMFORT_OWNERS), KEY_COMFORT_OWNERS, OWNER_DOMAINS, MAX_EXTERNAL_OWNERS),
     )
 
 
@@ -364,8 +391,17 @@ def parse_pdc_config(section: Any, *, allow_control: bool = False) -> PdcConfig:
         )
     except (TypeError, ValueError) as err:
         raise PdcConfigError(ERR_INVALID_VALUE, KEY_TRANSACTION) from err
+    outdoor = _entity(section.get(KEY_OUTDOOR), KEY_OUTDOOR, OUTDOOR_DOMAINS, required=False)
+    raw_min = section.get(KEY_OUTDOOR_MIN)
+    if (outdoor is None) != (raw_min is None):
+        # half a configuration would look protected without being so
+        raise PdcConfigError(ERR_REQUIRED, KEY_OUTDOOR if outdoor is None else KEY_OUTDOOR_MIN)
+    if raw_min is not None:
+        minimum = _number(raw_min, KEY_OUTDOOR_MIN, 0.0, -30.0, 30.0)
+        rooms = tuple(replace(room, policy=replace(room.policy, outdoor_min_c=minimum)) for room in rooms)
     return PdcConfig(
         mode=mode,
+        outdoor_entity_id=outdoor,
         power_entity_id=_entity(section.get(KEY_POWER), KEY_POWER, SENSOR_DOMAINS, required=True),  # type: ignore[arg-type]
         central_mode_entity_id=_entity(section.get(KEY_CENTRAL_MODE), KEY_CENTRAL_MODE, CENTRAL_MODE_DOMAINS, required=True),  # type: ignore[arg-type]
         rooms=rooms,
@@ -447,6 +483,17 @@ def as_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _outdoor_number(view: StateView) -> float | None:
+    """Outdoor temperature in °C from a sensor (its state) or a weather entity (its attribute)."""
+    if view.state in (None, STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return None
+    weather = "temperature" in view.attributes
+    unit = view.attributes.get("temperature_unit" if weather else "unit_of_measurement")
+    if unit not in (None, "°C"):
+        return None
+    return as_number(view.attributes.get("temperature") if weather else view.state)
+
+
 def _state_number(view: StateView) -> float | None:
     return None if view.state in (None, STATE_UNKNOWN, STATE_UNAVAILABLE) else as_number(view.state)
 
@@ -494,6 +541,7 @@ class PdcLocalInputs:
     cycle: PdcCycle | None = None
     room_manual_regulation: bool | None = None
     evaluated_at: float | None = None
+    automatic: str | None = None  # set when no helper is configured: the preference owned by the runtime
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,6 +639,7 @@ def collect_pdc_snapshot(
     temperature = lookup(states, room.temperature_entity_id)
     window = lookup(states, room.window_entity_id)
     power = lookup(states, config.power_entity_id)
+    outdoor = lookup(states, config.outdoor_entity_id)
     split = lookup(states, room.split_entity_id)
     pdc = lookup(states, room.pdc_entity_id)
     central = lookup(states, config.central_mode_entity_id)
@@ -626,7 +675,7 @@ def collect_pdc_snapshot(
         override=local.override if local.override is not None else override.state,
         managed=local.managed if local.managed is not None else managed.state,
         managed_changed_at=local.managed_changed_at if local.managed is not None else managed.changed_at,
-        automatic=automatic.state if room.automatic_entity_id else ("on" if room.automatic_enabled is True else "off"),
+        automatic=local.automatic if local.automatic is not None else (automatic.state if room.automatic_entity_id else ("on" if room.automatic_enabled is True else "off")),
         central_mode=central.state,
         radiator_mode=radiator.state,
         requested_hvac_mode=read_requested_hvac_mode(radiator.attributes),
@@ -652,6 +701,8 @@ def collect_pdc_snapshot(
         radiator_valve_mode=valve.state,
         radiator_inhibited=inhibited,
         room_manual_regulation=room_manual_regulation,
+        outdoor=_outdoor_number(outdoor),
+        outdoor_reported_at=outdoor.reported_at,
     )
     missing = tuple(entity_id for entity_id in room.room_entity_ids() + (config.power_entity_id, config.central_mode_entity_id) if lookup(states, entity_id).state is None)
     return PdcCollection(
@@ -863,6 +914,8 @@ def build_pdc_diagnostics(
     split_action: str | None = None,
     reason: str | None = None,
     release_held: bool = False,
+    automatic: Mapping[str, Any] | None = None,
+    comfort: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The per-room sensor attributes (``CONTRATTI.md`` section 4, schema v1).
 
@@ -912,5 +965,7 @@ def build_pdc_diagnostics(
         "pdc_mode": snapshot.pdc_mode if snapshot is not None else None,
         "split_action": split_action,
         "last_error": truncate_error(last_error),
+        "automatic": dict(automatic) if automatic is not None else None,
+        "comfort": dict(comfort) if comfort is not None else None,
     }
     return json_safe(attributes)

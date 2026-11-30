@@ -160,6 +160,19 @@ async def async_setup(
             schema=vol.Schema({vol.Required("room_key"): vol.Match(r"[a-z0-9_]{1,64}\Z")}),
         )
 
+        async def _handle_pdc_set_automatic(call):
+            manager = api.heating_pdc_manager
+            if manager is None or not await manager.async_set_automatic(call.data["room_key"], call.data["enabled"]):
+                raise HomeAssistantError("The native PDC controller cannot change the automatic mode of this room.")
+
+        # not an admin service: it replaces an input_boolean that every dashboard user could toggle
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_PDC_SET_AUTOMATIC,
+            _handle_pdc_set_automatic,
+            schema=vol.Schema({vol.Required("room_key"): vol.Match(r"[a-z0-9_]{1,64}\Z"), vol.Required("enabled"): cv.boolean}),
+        )
+
     # Initialize log collector
     # Note: Single shared instance stored in hass.data[DOMAIN] is used for all VTherm loggers.
     # This ensures that all log records are centralized in one ring buffer, regardless of reload.

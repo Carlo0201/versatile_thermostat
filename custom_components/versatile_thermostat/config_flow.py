@@ -997,7 +997,7 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
             if mode not in allowed_modes:
                 errors = {CONF_HO_PDC_MODE: "pdc_control_not_available" if mode == HO_MODE_CONTROL else "pdc_unsupported_mode"}
             else:
-                for key in ("power_entity_id", CONF_HO_CENTRAL_MODE):
+                for key in ("power_entity_id", CONF_HO_CENTRAL_MODE, "outdoor_entity_id", "outdoor_min_c"):
                     if user_input.get(key) in (None, ""):
                         runtime.pop(key, None)
                     else:
@@ -1010,6 +1010,11 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
                         for key in ("power_entity_id", CONF_HO_CENTRAL_MODE):
                             if self.hass.states.get(runtime[key]) is None:
                                 errors = {"base": "unknown_entity"}
+                        outdoor, minimum = runtime.get("outdoor_entity_id"), runtime.get("outdoor_min_c")
+                        if (outdoor is None) != (minimum is None):
+                            errors = {"outdoor_entity_id" if outdoor is None else "outdoor_min_c": "pdc_required"}
+                        elif outdoor is not None and self.hass.states.get(outdoor) is None:
+                            errors = {"outdoor_entity_id": "unknown_entity"}
                 if not errors:
                     self._pdc_store(mode, runtime)
                     if mode in (HO_MODE_OBSERVE, HO_MODE_CONTROL):
@@ -1091,7 +1096,9 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
         if mode == HO_MODE_CONTROL:
             schema = schema.extend({vol.Required(PDC_KEY_EXTERNAL_OWNERS): schema.schema[PDC_KEY_EXTERNAL_OWNERS]})
         errors: dict = {}
-        defaults: dict = {}
+        # a room removed in this same options session suggests its values: editing is remove + add
+        removed = getattr(self, "_pdc_removed", [])
+        defaults: dict = dict(removed[-1]) if removed else {}
         if user_input is not None:
             defaults = dict(user_input)
             room = {key: value for key, value in user_input.items() if value not in (None, "", [])}
@@ -1106,6 +1113,7 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
             errors = self._pdc_check(runtime, {key.schema for key in schema.schema}, mode=mode, confirmed=mode == HO_MODE_CONTROL)
             if not errors:
                 self._pdc_store(mode, runtime)
+                self._pdc_removed = [item for item in removed if item.get(CONF_HO_ROOM_KEY) != room.get(CONF_HO_ROOM_KEY)]
                 return await self.async_step_heating_pdc_rooms()
         return self.async_show_form(
             step_id="heating_pdc_add_room",
@@ -1121,6 +1129,7 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
         keys = [room.get(CONF_HO_ROOM_KEY) for room in rooms]
         if user_input is not None:
             removed = set(user_input.get(CONF_HO_PDC_ROOMS_TO_REMOVE) or [])
+            self._pdc_removed = getattr(self, "_pdc_removed", []) + [dict(room) for room in rooms if room.get(CONF_HO_ROOM_KEY) in removed]
             runtime[CONF_HO_ROOMS] = [room for room in rooms if room.get(CONF_HO_ROOM_KEY) not in removed]
             self._pdc_store(self._ho_section().get(CONF_HO_PDC_MODE, HO_MODE_OBSERVE), runtime)
             return await self.async_step_heating_pdc_rooms()

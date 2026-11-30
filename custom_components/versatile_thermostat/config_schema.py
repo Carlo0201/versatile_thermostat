@@ -328,6 +328,8 @@ def build_step_heating_pdc_schema(modes: list[str]) -> vol.Schema:
             ),
             vol.Optional(_pdc.KEY_POWER): _ho_entity_selector(_pdc.SENSOR_DOMAINS),
             vol.Optional(_pdc.KEY_CENTRAL_MODE): _ho_entity_selector(_pdc.CENTRAL_MODE_DOMAINS),
+            vol.Optional(_pdc.KEY_OUTDOOR): _ho_entity_selector(_pdc.OUTDOOR_DOMAINS),
+            vol.Optional(_pdc.KEY_OUTDOOR_MIN): selector.NumberSelector(selector.NumberSelectorConfig(min=-30, max=30, step=0.5, unit_of_measurement="°C", mode=selector.NumberSelectorMode.BOX)),
         }
     )
 
@@ -356,6 +358,10 @@ STEP_HEATING_PDC_ROOM_SCHEMA = vol.Schema(
         vol.Optional(_pdc.KEY_EXTERNAL_OWNERS): _ho_entity_selector(_pdc.OWNER_DOMAINS, multiple=True),
         vol.Optional(_pdc.KEY_SETPOINT_MIN, default=16): selector.NumberSelector(selector.NumberSelectorConfig(min=5, max=30, step=1, mode=selector.NumberSelectorMode.BOX)),
         vol.Optional(_pdc.KEY_MANUAL_BYPASS, default=False): selector.BooleanSelector(),
+        vol.Optional(_pdc.KEY_COMFORT, default=False): selector.BooleanSelector(),
+        vol.Optional(_pdc.KEY_COMFORT_DISPLAY): _ho_entity_selector(_pdc.SWITCH_DOMAINS),
+        vol.Optional(_pdc.KEY_COMFORT_BEEP): _ho_entity_selector(_pdc.SWITCH_DOMAINS),
+        vol.Optional(_pdc.KEY_COMFORT_OWNERS): _ho_entity_selector(_pdc.OWNER_DOMAINS, multiple=True),
     }
 )
 
