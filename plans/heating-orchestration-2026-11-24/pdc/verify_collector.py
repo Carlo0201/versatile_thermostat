@@ -22,6 +22,7 @@ No Home Assistant instance is used. Usage (any Python with Jinja2)::
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import importlib.util
 import itertools
@@ -102,6 +103,8 @@ def build_with_collector(room: dict[str, Any], case: dict[str, Any]):
     config, room_cfg = room_config(room, other)
     collection = pkg_collector.collect_pdc_snapshot(w, room_cfg, config)
     got = collection.snapshot
+    # The baseline templates have no data-gap tolerance (oikos.16): they cannot describe the start of a gap.
+    got = dataclasses.replace(got, temperature_changed_at=None, power_changed_at=None)
     assert got == reference, {"room": room["prefix"], "case": case, "collector": got, "reference": reference}
     stats["snapshots"] += 1
     check_observation(room, case, w, got, room_cfg, config)

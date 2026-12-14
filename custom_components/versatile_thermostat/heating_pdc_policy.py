@@ -235,6 +235,9 @@ class PdcPolicyConfig:
     safety_ceiling_c: float = 19.0
     safety_margin_c: float = 1.0
     window_running_grace_s: float = 120.0
+    # A running split tolerates window, room temperature or power turning unknown/unavailable
+    # (e.g. an MQTT reconnection) for less than this; starts never do.
+    data_gap_grace_s: float = 60.0
     override_window_open_s: float = 120.0
     override_window_unknown_s: float = 30.0
     setpoint_offset_c: float = 1.0
@@ -272,6 +275,7 @@ class PdcPolicyConfig:
             "safety_ceiling_c",
             "safety_margin_c",
             "window_running_grace_s",
+            "data_gap_grace_s",
             "override_window_open_s",
             "override_window_unknown_s",
             "start_settle_delay_s",
@@ -404,6 +408,9 @@ class PdcSnapshot:
     outdoor_reported_at: float | None = None
     # Since when the power has been at ``stop_power_w`` or more (``None``: below, or not tracked).
     power_high_since: float | None = None
+    # ``last_changed`` of the room temperature and power entities (start of a data gap).
+    temperature_changed_at: float | None = None
+    power_changed_at: float | None = None
 
     def __post_init__(self) -> None:
         """Validate the snapshot without touching caller data."""
@@ -438,6 +445,8 @@ class PdcSnapshot:
             "outdoor",
             "outdoor_reported_at",
             "power_high_since",
+            "temperature_changed_at",
+            "power_changed_at",
         ):
             _optional_number(name, getattr(self, name))
         if not isinstance(self.cycle, PdcCycle):
@@ -623,12 +632,40 @@ def recheck_after_setpoint(snapshot: PdcSnapshot, now: float, config: PdcPolicyC
     return start_core_ok(snapshot, now, config) and snapshot.pdc_setpoint == split_setpoint(snapshot.target, config) and schedule_ok(snapshot, now, config)
 
 
+def in_data_gap(changed_at: float | None, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """An existing entity unreadable since ``changed_at`` for less than ``data_gap_grace_s``.
+
+    ``None`` (entity missing, or instant unknown) is never a tolerated gap.
+    """
+    return changed_at is not None and 0 <= now - changed_at < config.data_gap_grace_s
+
+
+def window_gap(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """Window sensor unknown/unavailable for less than the data gap grace."""
+    return snapshot.window in (STATE_UNKNOWN, STATE_UNAVAILABLE) and in_data_gap(snapshot.window_changed_at, now, config)
+
+
+def temperature_gap(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """Room temperature unreadable for less than the data gap grace (target still known)."""
+    return snapshot.temperature is None and snapshot.target is not None and in_data_gap(snapshot.temperature_changed_at, now, config)
+
+
+def power_gap(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """House power unreadable for less than the data gap grace."""
+    return snapshot.power is None and in_data_gap(snapshot.power_changed_at, now, config)
+
+
+def window_running_strict(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """Window closed or open within the grace; unreadable is never accepted (start sequence)."""
+    return snapshot.window in (STATE_OFF, STATE_ON) and window_running_ok(snapshot, now, config)
+
+
 def window_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
-    """Window closed, or open for not more than the grace (HA ``for`` is strict)."""
+    """Window closed, open for not more than the grace (HA ``for`` is strict), or briefly unreadable."""
     if snapshot.window == STATE_OFF:
         return True
     if snapshot.window != STATE_ON:
-        return False
+        return window_gap(snapshot, now, config)
     changed = 0.0 if snapshot.window_changed_at is None else snapshot.window_changed_at
     return not (now - config.window_running_grace_s > changed)
 
@@ -645,14 +682,17 @@ def power_exceeded(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = 
     return p >= config.stop_power_hard_w or since is None or now - since >= config.stop_power_hold_s
 
 
-def keep_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
-    """Running protections (stop branch, negated) and the confirmation after HEAT."""
+def keep_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG, *, tolerate_gaps: bool = True) -> bool:
+    """Running protections (stop branch, negated) and the confirmation after HEAT.
+
+    ``tolerate_gaps=False`` (start sequence) treats any unreadable input as a stop.
+    """
+    gaps = tolerate_gaps
     return (
         automatic_ok(snapshot, config)
-        and _temperature_ok(snapshot, now, config)
-        and _power_fresh(snapshot, now, config)
-        and window_running_ok(snapshot, now, config)
-        and snapshot.power is not None
+        and (_temperature_ok(snapshot, now, config) or (gaps and temperature_gap(snapshot, now, config)))
+        and (_power_fresh(snapshot, now, config) or (gaps and power_gap(snapshot, now, config)))
+        and (window_running_ok(snapshot, now, config) if gaps else window_running_strict(snapshot, now, config))
         and not power_exceeded(snapshot, now, config)
         and snapshot.pdc_mode == STATE_HEAT
         and snapshot.split_mode == STATE_HEAT
@@ -757,7 +797,12 @@ def override_protection_stop(snapshot: PdcSnapshot, now: float, config: PdcPolic
     if snapshot.override != STATE_ON or snapshot.split_mode not in SPLIT_ACTIVE_MODES:
         return False
     p = snapshot.power
-    if p is None or p < 0 or power_exceeded(snapshot, now, config) or _age(now, snapshot.power_reported_at) > config.power_max_age_s or snapshot.central_mode == config.central_stopped_mode:
+    if p is None:
+        if not power_gap(snapshot, now, config):
+            return True
+    elif p < 0 or power_exceeded(snapshot, now, config) or _age(now, snapshot.power_reported_at) > config.power_max_age_s:
+        return True
+    if snapshot.central_mode == config.central_stopped_mode:
         return True
     changed = 0.0 if snapshot.window_changed_at is None else snapshot.window_changed_at
     if snapshot.window == STATE_ON and now - config.override_window_open_s > changed:
@@ -924,6 +969,13 @@ def _next_deadline(snapshot: PdcSnapshot, n: float, config: PdcPolicyConfig, rea
     if snapshot.managed == STATE_ON:
         if snapshot.window == STATE_ON and snapshot.window_changed_at is not None:
             add(snapshot.window_changed_at + config.window_running_grace_s)
+        # End of a tolerated data gap: the stop is decided at ``changed_at + data_gap_grace_s``.
+        if snapshot.window in (STATE_UNKNOWN, STATE_UNAVAILABLE) and snapshot.window_changed_at is not None:
+            add(snapshot.window_changed_at + config.data_gap_grace_s)
+        if snapshot.temperature is None and snapshot.temperature_changed_at is not None:
+            add(snapshot.temperature_changed_at + config.data_gap_grace_s)
+        if snapshot.power is None and snapshot.power_changed_at is not None:
+            add(snapshot.power_changed_at + config.data_gap_grace_s)
         if snapshot.cycle.mode == STATE_HEAT and snapshot.cycle.on is not None:
             add(snapshot.cycle.on + config.min_on_s)
     else:
@@ -987,9 +1039,19 @@ def _build_conditions(
     )
     temp_age = _age(n, snapshot.temperature_reported_at)
     temp_fresh = snapshot.temperature is not None and snapshot.target is not None and temp_age <= config.temperature_max_age_s
-    boolean("temperature", temp_fresh, CODE_TEMPERATURE_MISSING, temp_age, f"<={_format_number(config.temperature_max_age_s)}", unknown=True, unit="s")
+    temp_expected = f"<={_format_number(config.temperature_max_age_s)}"
+    if running and not temp_fresh and temperature_gap(snapshot, n, config):
+        assert snapshot.temperature_changed_at is not None
+        add("temperature", CONDITION_WAIT, CODE_TEMPERATURE_MISSING, temp_age, temp_expected, snapshot.temperature_changed_at + config.data_gap_grace_s, "s")
+    else:
+        boolean("temperature", temp_fresh, CODE_TEMPERATURE_MISSING, temp_age, temp_expected, unknown=True, unit="s")
     power_age = _age(n, snapshot.power_reported_at)
-    boolean("power_data", _power_fresh(snapshot, n, config), CODE_POWER_MISSING, power_age, f"<={_format_number(config.power_max_age_s)}", unknown=True, unit="s")
+    power_expected = f"<={_format_number(config.power_max_age_s)}"
+    if running and not _power_fresh(snapshot, n, config) and power_gap(snapshot, n, config):
+        assert snapshot.power_changed_at is not None
+        add("power_data", CONDITION_WAIT, CODE_POWER_MISSING, power_age, power_expected, snapshot.power_changed_at + config.data_gap_grace_s, "s")
+    else:
+        boolean("power_data", _power_fresh(snapshot, n, config), CODE_POWER_MISSING, power_age, power_expected, unknown=True, unit="s")
 
     if config.outdoor_min_c is not None:
         expected = f">={_format_number(config.outdoor_min_c)}"
@@ -1014,7 +1076,11 @@ def _build_conditions(
             ("stability", "s"),
         ):
             add(cid, CONDITION_NA, unit=unit)
-        boolean("window_running", window_running_ok(snapshot, n, config), CODE_WINDOW, snapshot.window, "off|on<=grace", unknown=not has_value(snapshot.window))
+        if window_gap(snapshot, n, config):
+            assert snapshot.window_changed_at is not None
+            add("window_running", CONDITION_WAIT, CODE_WINDOW, snapshot.window, "off|on<=grace", snapshot.window_changed_at + config.data_gap_grace_s)
+        else:
+            boolean("window_running", window_running_ok(snapshot, n, config), CODE_WINDOW, snapshot.window, "off|on<=grace", unknown=not has_value(snapshot.window))
         power_limit = f"<{_format_number(config.stop_power_w)}"
         if snapshot.power is None:
             add("power_stop", CONDITION_UNKNOWN, CODE_POWER_HIGH, None, power_limit, unit="W")

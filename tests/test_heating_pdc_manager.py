@@ -53,6 +53,7 @@ class FakeInhibition:
         self.hass = hass
         self.calls: list[tuple[str, str]] = []
         self.transition = 0
+        self.owners: dict[str, str] = {}
 
     def _publish(self, entity_id: str, inhibited: bool) -> None:
         self.transition += 1
@@ -69,6 +70,22 @@ class FakeInhibition:
     async def unset(self, entity_id: str) -> None:
         self.calls.append(("unset", entity_id))
         self._publish(entity_id, False)
+
+    async def acquire(self, entity_id: str, owner: str) -> bool:
+        self.calls.append(("acquire", entity_id))
+        self.owners[entity_id] = owner
+        self._publish(entity_id, True)
+        return True
+
+    async def release(self, entity_id: str, owner: str) -> bool:
+        self.calls.append(("release", entity_id))
+        if self.owners.get(entity_id) == owner:
+            del self.owners[entity_id]
+        self._publish(entity_id, False)
+        return True
+
+    def owns(self, entity_id: str, owner: str) -> bool | None:
+        return self.owners.get(entity_id) == owner
 
     def started(self, entity_id: str) -> bool:
         return True
@@ -184,7 +201,7 @@ async def test_control_forwards_a_user_command_as_a_manual_override_and_never_se
     await hass.async_block_till_done()
     runtime = manager.runtime
     assert runtime.override("carlo").active and runtime.override("carlo").provenance == "user"
-    assert runtime.transaction("carlo").phase == "override_hold" and ("set", RAD) in inhibition.calls
+    assert runtime.transaction("carlo").phase == "override_hold" and ("acquire", RAD) in inhibition.calls
     for call in mode_calls:
         assert call.context.user_id is None  # the integration's own commands are never taken as a user command
     await manager.async_stop()

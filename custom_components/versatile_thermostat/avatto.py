@@ -5,7 +5,8 @@ import math
 START_GAP = 0.3
 # Degrees above the target sent while the room asks for heat.
 HOLD_OPEN_OFFSET = 5.0
-STOP_MARGIN = 0.3
+# Radiators stop at the target (the heat pump keeps its own margin).
+STOP_MARGIN = 0.0
 
 
 def room_demand(current: float | None, target: float | None, was_heating: bool) -> bool | None:

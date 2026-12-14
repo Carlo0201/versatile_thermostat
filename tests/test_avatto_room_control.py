@@ -20,7 +20,7 @@ from .test_setpoint_modifier import record_commands
 
 @pytest.mark.parametrize(
     ("current", "was_heating", "expected"),
-    [(17.8, True, False), (17.7, True, True), (17.5, True, True), (17.4, True, True), (17.4, False, False), (17.2, False, True), (None, False, None)],
+    [(17.8, True, False), (17.7, True, False), (17.5, True, False), (17.4, True, True), (17.4, False, False), (17.2, False, True), (None, False, None)],
 )
 def test_room_demand(current, was_heating, expected):
     """Demand has different thresholds for starting and stopping."""
@@ -61,7 +61,7 @@ async def test_avatto_handoff_and_temperature_changes(hass, skip_send_event, fak
     await send_temperature_change_event(entity, 17.4, now)
     assert valve.last_sent_temperature == 22.5
     await send_temperature_change_event(entity, 17.5, now)
-    assert valve.last_sent_temperature == 22.5
+    assert valve.last_sent_temperature == standby
     await send_temperature_change_event(entity, 17.8, now)
     assert valve.last_sent_temperature == standby
     entity.remove_thermostat()

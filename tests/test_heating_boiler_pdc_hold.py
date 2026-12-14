@@ -47,6 +47,16 @@ def test_a_heat_pump_that_cannot_start_does_not_delay_the_boiler(blocked):
     assert not hold.pdc_hold(T, T + 20, view(blocked))
 
 
+def test_an_idle_transaction_does_not_hold_the_boiler():
+    """12/12 09:16, Camera Carlo: boost with 6.7 °C outside, last transaction idle since the evening before."""
+    idle = view(("outdoor_temperature", "fail"), phase="idle")
+    idle[1]["transaction"]["failure"] = "temperature_limit"
+    assert not hold.pdc_hold(T, T + 20, idle)
+    assert not hold.pdc_hold(T, T + 20, view(("outdoor_temperature", "fail"), phase=""))
+    # An idle transaction does not hide a pump that is about to take the room.
+    assert hold.pdc_hold(T, T + 20, view(phase="idle"))
+
+
 def test_the_hold_is_bounded_and_needs_a_heat_pump_in_control():
     assert not hold.pdc_hold(T, T + hold.HOLD_MAX_S, view())
     assert not hold.pdc_hold(T, T + 20, None)

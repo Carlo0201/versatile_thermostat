@@ -139,7 +139,8 @@ async def test_unload_and_reload_cancel_the_manager_and_never_duplicate_it(hass:
     assert api.heating_pdc_manager is None and not first.is_running and first._unsubs == [] and first.runtime._stopped
     assert await hass.config_entries.async_setup(entry.entry_id)
     await settle(hass)
-    second = api.heating_pdc_manager
+    # The unload of the last entry drops the API object: the setup creates a new one.
+    second = VersatileThermostatAPI.get_vtherm_api(hass).heating_pdc_manager
     assert second is not first and second.is_running and not first.is_running
     assert await hass.config_entries.async_unload(entry.entry_id)
 

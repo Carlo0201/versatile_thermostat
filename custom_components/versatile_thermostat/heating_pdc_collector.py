@@ -54,6 +54,7 @@ from .heating_pdc_policy import (
     recheck_after_setpoint,
     split_setpoint,
     window_running_ok,
+    window_running_strict,
 )
 from .heating_pdc_provenance import DeviceState, OverrideState
 from .heating_pdc_transaction import (
@@ -682,11 +683,13 @@ def collect_pdc_snapshot(
         preset_mode=_text(radiator.attributes.get("preset_mode")),
         temperature=_state_number(temperature),
         temperature_reported_at=temperature.reported_at,
+        temperature_changed_at=temperature.changed_at,
         target=as_number(radiator.attributes.get("temperature")),
         window=window.state,
         window_changed_at=window.changed_at,
         power=_state_number(power),
         power_reported_at=power.reported_at,
+        power_changed_at=power.changed_at,
         split_mode=split.state,
         split_changed_at=split.changed_at,
         pdc_mode=pdc.state,
@@ -771,7 +774,7 @@ def build_observation(
     elif phase == PHASE_WAITING_TARGET:
         conditions = recheck_after_setpoint(snapshot, now, config)
     elif phase == PHASE_WAITING_HEAT:
-        conditions = keep_running_ok(snapshot, now, config)
+        conditions = keep_running_ok(snapshot, now, config, tolerate_gaps=False)
     else:
         conditions = None
     setpoint = split_setpoint(snapshot.target, config)
@@ -806,7 +809,7 @@ def unsafe_during_start(snapshot: PdcSnapshot, now: float, config: PdcPolicyConf
         return True
     if phase in (PHASE_WAITING_RADIATOR, PHASE_WAITING_TARGET):
         return snapshot.window != STATE_OFF
-    return not window_running_ok(snapshot, now, config)
+    return not window_running_strict(snapshot, now, config)
 
 
 def radiator_released_while_running(snapshot: PdcSnapshot, tx: PdcTransaction) -> bool:

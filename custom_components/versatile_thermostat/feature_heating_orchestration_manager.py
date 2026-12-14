@@ -42,7 +42,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from homeassistant.const import (
     ATTR_DOMAIN,
@@ -165,6 +165,18 @@ STORE_COMMAND_DELAY_S = 2
 # A published evaluation is refreshed at least this often (Oikos accepts -2..+45 s,
 # the poll runs every 15 s: a refresh every second tick keeps the age below 31 s).
 PUBLISH_HEARTBEAT_S = 25.0
+# A room without material changes is refreshed with a boiler publication once it is at least this old.
+ROOM_REFRESH_S = 10.0
+
+
+class RoomUpdate(NamedTuple):
+    """A room status ready to be published with the boiler snapshot of the same generation."""
+
+    room_key: str
+    state: str
+    attributes: dict[str, Any]
+    signature: tuple[Any, ...]
+    changed: bool
 STORE_FLUSH_TIMEOUT_S = 5.0
 # An error of the start (store, legacy seed) is shown this long, then released: it must
 # not mask the errors of the following evaluations for the whole life of the manager.
@@ -544,8 +556,8 @@ class FeatureHeatingOrchestrationManager:
             )
 
     @callback
-    def _room_updates(self, result: EvaluationResult) -> list[tuple[str, str, dict[str, Any]]]:
-        """Prepare material changes and heartbeats before publishing the shared generation."""
+    def _room_updates(self, result: EvaluationResult) -> list["RoomUpdate"]:
+        """Rooms with a material change and rooms old enough to be refreshed with the boiler snapshot."""
         updates = []
         config = self._config
         if config is None:
@@ -587,13 +599,14 @@ class FeatureHeatingOrchestrationManager:
                 attributes.get("override_active"),
                 attributes.get("override_ends_at"),
             )
+            # A material change forces the boiler snapshot of the same generation. A room that only
+            # needs a refresh rides along with the next boiler publication: per-room heartbeats would
+            # otherwise force the boiler sensor every few seconds (one room or another is always due).
+            changed = signature != self._room_signatures.get(room.room_key)
             last = self._room_last_publish.get(room.room_key)
-            due = last is None or not 0 <= result.now - last < PUBLISH_HEARTBEAT_S
-            if signature == self._room_signatures.get(room.room_key) and not due:
-                continue
-            self._room_signatures[room.room_key] = signature
-            self._room_last_publish[room.room_key] = result.now
-            updates.append((room.room_key, state, attributes))
+            refresh = last is None or not 0 <= result.now - last < ROOM_REFRESH_S
+            if changed or refresh:
+                updates.append(RoomUpdate(room.room_key, state, attributes, signature, changed))
         return updates
 
     @callback
@@ -1392,14 +1405,21 @@ class FeatureHeatingOrchestrationManager:
         if decision.reason != self._last_reason:
             _LOGGER.debug("%s - boiler decision %s/%s (%s)", self, decision.action, decision.reason, self.mode)
             self._last_reason = decision.reason
-        updates = []
+        updates: list[RoomUpdate] = []
         try:
             updates = self._room_updates(result)
         except Exception:
             _LOGGER.exception("%s - room status evaluation failed", self)
-        self._publish_evaluation(decision.reason, attributes, result.now, force=bool(updates))
-        for key, state, room_attributes in updates:
-            self._publish_room(key, state, room_attributes)
+        # Rooms are published only together with the boiler snapshot (same ``generation``). The boiler
+        # is published at least every ``PUBLISH_HEARTBEAT_S``, so a room is never older than
+        # ``PUBLISH_HEARTBEAT_S + ROOM_REFRESH_S``, inside the 45 s freshness window of the cards.
+        published = self._publish_evaluation(decision.reason, attributes, result.now, force=any(item.changed for item in updates))
+        if not published:
+            return
+        for item in updates:
+            self._room_signatures[item.room_key] = item.signature
+            self._room_last_publish[item.room_key] = result.now
+            self._publish_room(item.room_key, item.state, item.attributes)
 
     # ------------------------------------------------------------------ logbook
 

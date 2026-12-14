@@ -29,6 +29,7 @@ from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
 from custom_components.versatile_thermostat import feature_heating_orchestration_manager as manager_module
+from custom_components.versatile_thermostat import heating_boiler_collector as collector_module
 from custom_components.versatile_thermostat.heating_boiler_collector import SCHEMA_VERSION, cycle_to_dict
 from custom_components.versatile_thermostat.sensor import HeatingOrchestrationBoilerSensor
 from custom_components.versatile_thermostat.vtherm_central_api import VersatileThermostatAPI
@@ -480,12 +481,58 @@ async def test_sample_updates_alone_do_not_rewrite_the_diagnostic(hass: HomeAssi
     entity_id = sensor_entity_id(hass, entry)
     writes = async_capture_events(hass, "state_changed")
     writes.clear()
-    for index in range(5):
+    base = hass.states.get("climate.vt_living").attributes["current_temperature"]
+    for index in range(1, 6):
         attributes = dict(hass.states.get("climate.vt_living").attributes)
-        attributes["current_temperature"] = 18.0 + index * 0.1  # a new sample, still the same decision
+        # A new sample, still the same decision and the same room gap to 0.1 (a gap step is a room change).
+        attributes["current_temperature"] = base + index * 0.001
         hass.states.async_set("climate.vt_living", "heat", attributes)
         await settle(hass)
     assert [event for event in writes if event.data["entity_id"] == entity_id] == []
+
+
+def room_sensor(hass: HomeAssistant, entry: MockConfigEntry, room_key: str):
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_heating_orchestration_room_{room_key}")
+    assert entity_id is not None
+    return hass.states.get(entity_id)
+
+
+async def test_room_heartbeats_ride_along_with_the_boiler(hass: HomeAssistant, init_vtherm_api, clock):
+    """12/12: per-room heartbeats forced the boiler sensor every ~4 s on the plant."""
+    put_states(hass, world(clock.now))
+    entry = await setup_central(hass, observe_section())
+    entity_id = sensor_entity_id(hass, entry)
+    writes = async_capture_events(hass, "state_changed")
+    for _ in range(8):  # 2 minutes of polls with nothing new
+        await clock.advance(hass, 15)
+    boiler_writes = [event for event in writes if event.data["entity_id"] == entity_id]
+    assert 3 <= len(boiler_writes) <= 6  # only the 25 s heartbeat, not one write per room and poll
+    generation = diagnostic(hass, entry).attributes["generation"]
+    for room_key in ("bedroom", "living"):
+        room = room_sensor(hass, entry, room_key)
+        assert room.attributes["generation"] == generation
+        assert clock.now - room.attributes["evaluated_at"] < 45  # still fresh for the cards
+
+
+async def test_a_room_change_publishes_the_room_and_the_boiler_with_one_generation(hass: HomeAssistant, init_vtherm_api, clock):
+    put_states(hass, world(clock.now))
+    entry = await setup_central(hass, observe_section())
+    before = diagnostic(hass, entry).attributes["generation"]
+    attributes = dict(hass.states.get("climate.vt_living").attributes)
+    attributes["current_temperature"] = attributes["current_temperature"] - 0.5  # the room gap moves by 0.5
+    hass.states.async_set("climate.vt_living", "heat", attributes)
+    await settle(hass)
+    generation = diagnostic(hass, entry).attributes["generation"]
+    assert generation == before + 1
+    assert room_sensor(hass, entry, "living").attributes["generation"] == generation
+
+
+def test_the_same_deadline_on_whole_seconds_is_not_a_change():
+    """The first evaluation anchors on the exact clock, the restored cycle on whole seconds."""
+    exact = collector_module.publication_signature("normal_wait", {"deadline": 1_797_070_959.697522})
+    whole = collector_module.publication_signature("normal_wait", {"deadline": 1_797_070_959.0})
+    later = collector_module.publication_signature("normal_wait", {"deadline": 1_797_070_960.0})
+    assert exact == whole and whole != later
 
 
 async def test_one_clock_per_evaluation(hass: HomeAssistant, init_vtherm_api, clock):

@@ -24,6 +24,9 @@ MANUAL_AGE_S: Final = 120.0
 MANUAL_AGE_WITH_PDC_S: Final = HOLD_MAX_S + MANUAL_AGE_S
 
 _OPEN: Final = ("pass", "observe", "na")
+# The heat pump publishes its last transaction even when none is running: phase ``idle`` (with the failure of
+# the previous one) means that the pump is not taking the room, so it must not hold the boiler.
+_NO_TRANSACTION_PHASES: Final = (None, "", "idle")
 
 
 def _number(value: Any) -> float | None:
@@ -49,7 +52,9 @@ def pdc_hold(started_at: float, now: float, view: tuple[Any, Mapping[str, Any]] 
     if evaluated is None or evaluated < started_at + SETTLE_S:
         return age < FIRST_EVALUATION_S
     transaction = attributes.get("transaction")
-    if attributes.get("managed") is True or (isinstance(transaction, Mapping) and transaction.get("phase")):
+    if attributes.get("managed") is True or (
+        isinstance(transaction, Mapping) and transaction.get("phase") not in _NO_TRANSACTION_PHASES
+    ):
         return True
     conditions = attributes.get("conditions")
     if not isinstance(conditions, (list, tuple)) or not conditions:

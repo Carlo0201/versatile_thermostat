@@ -60,7 +60,7 @@ DIAG_FILE = PDC_DIR / "fonti" / "pdc_diagnostica_2026-11-23.json"
 DIAG = json.loads(DIAG_FILE.read_text(encoding="utf-8"))
 
 # The baseline templates keep the times of the legacy automations; the shipped defaults differ since oikos.12.
-LEGACY_TIMES = {"min_on_s": 600.0, "off_cooldown_s": 600.0, "stop_margin_c": 0.2, "safety_ceiling_c": 0.0, "safety_margin_c": 0.5}
+LEGACY_TIMES = {"min_on_s": 600.0, "off_cooldown_s": 600.0, "stop_margin_c": 0.2, "safety_ceiling_c": 0.0, "safety_margin_c": 0.5, "data_gap_grace_s": 0.0}
 ROOMS = {
     "camera_carlo": {
         "prefix": "camera_carlo",

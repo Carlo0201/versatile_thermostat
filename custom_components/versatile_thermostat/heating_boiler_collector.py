@@ -1111,6 +1111,17 @@ def _freeze(value: Any) -> Any:
     return value
 
 
+def _signature_scalar(key: str, value: Any) -> Any:
+    """Timestamps in the signature are compared to the whole second.
+
+    The first evaluation anchors the M1 timers on the exact clock, the restored cycle on whole
+    seconds (``int``): the same deadline must not look like a change between the two.
+    """
+    if key == "deadline" and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return math.floor(value)
+    return _freeze(value)
+
+
 def publication_signature(state: str, attributes: Mapping[str, Any]) -> tuple[Any, ...]:
     """Hashable summary of what a consumer must be told as soon as it changes.
 
@@ -1125,7 +1136,7 @@ def publication_signature(state: str, attributes: Mapping[str, Any]) -> tuple[An
     conditions = tuple((item.get("id"), item.get("status"), item.get("reason_code")) for item in attributes.get("conditions") or ())
     return (
         state,
-        tuple(_freeze(attributes.get(key)) for key in SIGNIFICANT_SCALAR_KEYS),
+        tuple(_signature_scalar(key, attributes.get(key)) for key in SIGNIFICANT_SCALAR_KEYS),
         _freeze(attributes.get("inputs")),
         _freeze(attributes.get("cycle")),
         _freeze(attributes.get("external_owners")),
