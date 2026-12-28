@@ -1618,3 +1618,38 @@ def test_a_short_power_peak_does_not_stop_the_split_but_a_lasting_one_does():
         assert rt.transaction("carlo").phase != tr.PHASE_RUNNING
 
     run(scenario())
+
+
+def test_isolated_peaks_over_3200_w_are_ridden_out_and_a_lasting_one_stops_after_25_s():
+    """Readings of 28/12/2026: an iron adds about 2 kW for one meter reading at a time."""
+
+    async def scenario() -> None:
+        plant, rt = make()
+        await run_until_running(plant)
+        power = rt._config.power_entity_id  # pylint: disable=protected-access
+
+        async def read(value: float, seconds: float = 10.7) -> str:
+            plant.set(power, str(value))
+            await plant.settle()
+            await plant.advance(seconds)
+            return rt.transaction("carlo").phase
+
+        for value in (1075.1, 3046.7, 1109.1, 1126.1, 2765.6, 1176.3, 1308.3, 3242.6, 286.1, 3900.0, 1300.0):
+            assert await read(value) == tr.PHASE_RUNNING, value
+        assert await read(3242.6) == tr.PHASE_RUNNING
+        assert await read(3300.0) == tr.PHASE_RUNNING
+        assert await read(3250.0, 5.0) != tr.PHASE_RUNNING
+
+    run(scenario())
+
+
+def test_4000_w_stops_at_the_first_reading():
+    async def scenario() -> None:
+        plant, rt = make()
+        await run_until_running(plant)
+        plant.set(rt._config.power_entity_id, "4000")  # pylint: disable=protected-access
+        await plant.settle()
+        await plant.advance(1.0)
+        assert rt.transaction("carlo").phase != tr.PHASE_RUNNING
+
+    run(scenario())

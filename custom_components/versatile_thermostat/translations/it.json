@@ -480,7 +480,7 @@
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nulla viene osservato. observe: valuta e pubblica, non comanda mai. Indipendente dalla modalità caldaia.",
-                    "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto a 2700 W)",
+                    "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto per consumo alto)",
                     "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)",
                     "outdoor_entity_id": "Facoltativo, insieme alla minima. Sotto la minima, o senza un dato più recente di 3 ore, la pompa di calore non parte e scalda il radiatore.",
                     "outdoor_min_c": "Facoltativo, insieme all'entità. Vale solo per l'avvio: una pompa di calore già accesa non viene fermata."
@@ -1078,7 +1078,7 @@
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nulla viene osservato. observe: valuta e pubblica, non comanda mai. Indipendente dalla modalità caldaia.",
-                    "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto a 2700 W)",
+                    "power_entity_id": "Potenza della casa in W (la usano il limite di avvio e l'arresto per consumo alto)",
                     "central_mode_entity_id": "Select del modo centrale (Auto / Heat only consentono la pompa di calore)",
                     "outdoor_entity_id": "Facoltativo, insieme alla minima. Sotto la minima, o senza un dato più recente di 3 ore, la pompa di calore non parte e scalda il radiatore.",
                     "outdoor_min_c": "Facoltativo, insieme all'entità. Vale solo per l'avvio: una pompa di calore già accesa non viene fermata."

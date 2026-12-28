@@ -96,6 +96,7 @@ from .heating_pdc_policy import (
     other_pdc_free,
     override_protection_stop,
     parse_pdc_cycle,
+    power_stop_at,
     split_setpoint,
 )
 from .heating_pdc_provenance import (
@@ -296,7 +297,8 @@ class _Room:
     suspend_state: str = SUSPENSION_NONE
     suspend_attempts: int = 0
     emergency_last: float | None = None
-    power_high_since: float | None = None  # RAM only: after a restart the hold time starts again
+    power_high_since: float | None = None  # RAM only: after a restart the hold times start again
+    power_hard_since: float | None = None
     last_sync: tuple[Any, ...] | None = None
     last_state: str = STATE_STARTING
     last_attributes: dict[str, Any] = field(default_factory=dict)
@@ -709,14 +711,18 @@ class PdcRuntime:
         return collection
 
     def _track_power(self, room: _Room, snapshot: PdcSnapshot, now: float) -> PdcSnapshot:
-        """Remember since when the power has been over the stop threshold (``control`` only)."""
+        """Remember since when the power has been over each stop threshold (``control`` only)."""
         if self._config.mode != MODE_CONTROL:
             return snapshot
-        if snapshot.power is None or snapshot.power < room.cfg.policy.stop_power_w:
-            room.power_high_since = None
-        elif room.power_high_since is None or room.power_high_since > now:
-            room.power_high_since = now
-        return replace(snapshot, power_high_since=room.power_high_since)
+
+        def since(threshold: float, previous: float | None) -> float | None:
+            if snapshot.power is None or snapshot.power < threshold:
+                return None
+            return now if previous is None or previous > now else previous
+
+        room.power_high_since = since(room.cfg.policy.stop_power_w, room.power_high_since)
+        room.power_hard_since = since(room.cfg.policy.stop_power_hard_w, room.power_hard_since)
+        return replace(snapshot, power_high_since=room.power_high_since, power_hard_since=room.power_hard_since)
 
     def _seed_cycle(self, room: _Room, states: Mapping[str, Any]) -> None:
         """Once: take the cycle of the legacy helper (read only) when the runtime has none."""
@@ -1749,8 +1755,8 @@ class PdcRuntime:
             wake.append(room.override.until)
         if not room.recovered:
             wake.append(now + RECOVERY_RECHECK_S)
-        if room.power_high_since is not None:
-            wake.append(room.power_high_since + room.cfg.policy.stop_power_hold_s)
+        if room.snapshot is not None:
+            wake.append(power_stop_at(room.snapshot, room.cfg.policy))
         times = [w for w in wake if w is not None and w > now]
         self._schedule_wake(room, min(times) if times else None, now)
         in_flight = room.tx.phase not in (PHASE_IDLE, PHASE_RUNNING)

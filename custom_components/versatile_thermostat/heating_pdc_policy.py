@@ -223,9 +223,12 @@ class PdcPolicyConfig:
     power_budget_w: float = 2600.0
     diagnostic_power_limit_w: float = 1100.0
     stop_power_w: float = 2700.0
-    # A running split stops for power only after ``stop_power_hold_s`` at ``stop_power_w``, at once from ``stop_power_hard_w``.
-    stop_power_hard_w: float = 3200.0
+    # A running split stops for power after ``stop_power_hold_s`` at ``stop_power_w``, after ``stop_power_hard_hold_s``
+    # at ``stop_power_hard_w`` (the meter reports every ~11 s: a single peak is not enough), at once from ``stop_power_instant_w``.
     stop_power_hold_s: float = 60.0
+    stop_power_hard_w: float = 3200.0
+    stop_power_hard_hold_s: float = 25.0
+    stop_power_instant_w: float = 4000.0
     schedule_horizon_s: float = 600.0
     off_cooldown_s: float = 1200.0
     raw_guard_s: float = 600.0
@@ -267,6 +270,8 @@ class PdcPolicyConfig:
             "stop_power_w",
             "stop_power_hard_w",
             "stop_power_hold_s",
+            "stop_power_hard_hold_s",
+            "stop_power_instant_w",
             "schedule_horizon_s",
             "off_cooldown_s",
             "raw_guard_s",
@@ -408,6 +413,8 @@ class PdcSnapshot:
     outdoor_reported_at: float | None = None
     # Since when the power has been at ``stop_power_w`` or more (``None``: below, or not tracked).
     power_high_since: float | None = None
+    # The same for ``stop_power_hard_w``.
+    power_hard_since: float | None = None
     # ``last_changed`` of the room temperature and power entities (start of a data gap).
     temperature_changed_at: float | None = None
     power_changed_at: float | None = None
@@ -445,6 +452,7 @@ class PdcSnapshot:
             "outdoor",
             "outdoor_reported_at",
             "power_high_since",
+            "power_hard_since",
             "temperature_changed_at",
             "power_changed_at",
         ):
@@ -670,16 +678,28 @@ def window_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig
     return not (now - config.window_running_grace_s > changed)
 
 
-def power_exceeded(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
-    """The power protection of a split already running (a missing reading is judged by the callers).
+def power_stop_at(snapshot: PdcSnapshot, config: PdcPolicyConfig = DEFAULT_CONFIG) -> float | None:
+    """When the current power stops a running split (``None``: below every threshold, ``0.0``: at once).
 
-    Without ``power_high_since`` (nobody tracks how long) the threshold acts at once.
+    A threshold whose start instant is missing (nobody tracks how long) acts at once.
     """
     p = snapshot.power
     if p is None or p < config.stop_power_w:
-        return False
-    since = snapshot.power_high_since
-    return p >= config.stop_power_hard_w or since is None or now - since >= config.stop_power_hold_s
+        return None
+    if p >= config.stop_power_instant_w or snapshot.power_high_since is None:
+        return 0.0
+    at = snapshot.power_high_since + config.stop_power_hold_s
+    if p < config.stop_power_hard_w:
+        return at
+    if snapshot.power_hard_since is None:
+        return 0.0
+    return min(at, snapshot.power_hard_since + config.stop_power_hard_hold_s)
+
+
+def power_exceeded(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG) -> bool:
+    """The power protection of a split already running (a missing reading is judged by the callers)."""
+    at = power_stop_at(snapshot, config)
+    return at is not None and now >= at
 
 
 def keep_running_ok(snapshot: PdcSnapshot, now: float, config: PdcPolicyConfig = DEFAULT_CONFIG, *, tolerate_gaps: bool = True) -> bool:
@@ -962,8 +982,7 @@ def _next_deadline(snapshot: PdcSnapshot, n: float, config: PdcPolicyConfig, rea
         add(snapshot.temperature_reported_at + config.temperature_max_age_s)
     if snapshot.power_reported_at is not None:
         add(snapshot.power_reported_at + config.power_max_age_s)
-    if snapshot.power_high_since is not None:
-        add(snapshot.power_high_since + config.stop_power_hold_s)
+    add(power_stop_at(snapshot, config))
     if config.outdoor_min_c is not None and snapshot.outdoor_reported_at is not None:
         add(snapshot.outdoor_reported_at + config.outdoor_max_age_s)
     if snapshot.managed == STATE_ON:
@@ -1089,7 +1108,7 @@ def _build_conditions(
         elif power_exceeded(snapshot, n, config):
             add("power_stop", CONDITION_FAIL, CODE_POWER_HIGH, snapshot.power, power_limit, unit="W")
         else:  # above the limit, the hold time is running
-            add("power_stop", CONDITION_WAIT, CODE_POWER_HIGH, snapshot.power, power_limit, snapshot.power_high_since + config.stop_power_hold_s, "W")
+            add("power_stop", CONDITION_WAIT, CODE_POWER_HIGH, snapshot.power, power_limit, power_stop_at(snapshot, config), "W")
         boolean(
             "split_heat",
             snapshot.pdc_mode == STATE_HEAT and snapshot.split_mode == STATE_HEAT,

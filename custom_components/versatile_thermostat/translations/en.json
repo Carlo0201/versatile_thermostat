@@ -492,7 +492,7 @@
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nothing is observed. observe: evaluates and publishes, never commands. Independent of the boiler mode.",
-                    "power_entity_id": "Power of the house in W (the start limit and the 2700 W stop use it)",
+                    "power_entity_id": "Power of the house in W (the start limit and the power stop use it)",
                     "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)",
                     "outdoor_entity_id": "Optional, together with the minimum. Below it, or without a reading newer than 3 hours, the heat pump does not start and the radiator heats.",
                     "outdoor_min_c": "Optional, together with the entity. Applies to the start only: a running heat pump is not stopped."
@@ -1102,7 +1102,7 @@
                 },
                 "data_description": {
                     "pdc_mode": "disabled: nothing is observed. observe: evaluates and publishes, never commands. Independent of the boiler mode.",
-                    "power_entity_id": "Power of the house in W (the start limit and the 2700 W stop use it)",
+                    "power_entity_id": "Power of the house in W (the start limit and the power stop use it)",
                     "central_mode_entity_id": "Central mode select (Auto / Heat only allow the heat pump)",
                     "outdoor_entity_id": "Optional, together with the minimum. Below it, or without a reading newer than 3 hours, the heat pump does not start and the radiator heats.",
                     "outdoor_min_c": "Optional, together with the entity. Applies to the start only: a running heat pump is not stopped."
